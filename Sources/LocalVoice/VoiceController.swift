@@ -68,7 +68,6 @@ final class OfflineRecognizerRunner: @unchecked Sendable {
                 let t0 = CFAbsoluteTimeGetCurrent()
                 let dir = URL(fileURLWithPath: spec.directoryPath, isDirectory: true)
                 let featConfig = sherpaOnnxFeatureConfig(sampleRate: 16000, featureDim: 80)
-                let modelConfig: SherpaOnnxOfflineModelConfig
 
                 switch spec.model {
                 case .qwen3Asr:
@@ -84,13 +83,19 @@ final class OfflineRecognizerRunner: @unchecked Sendable {
                         seed: 42,
                         hotwords: ""
                     )
-                    modelConfig = sherpaOnnxOfflineModelConfig(
+                    let modelConfig = sherpaOnnxOfflineModelConfig(
                         tokens: "",
                         numThreads: spec.numThreads,
                         provider: "cpu",
                         debug: 0,
                         qwen3Asr: qwen3
                     )
+                    var config = sherpaOnnxOfflineRecognizerConfig(
+                        featConfig: featConfig,
+                        modelConfig: modelConfig,
+                        decodingMethod: "greedy_search"
+                    )
+                    self.recognizer = SherpaOnnxOfflineRecognizer(config: &config)
 
                 case .funasrNano:
                     let funasr = sherpaOnnxOfflineFunASRNanoModelConfig(
@@ -106,13 +111,19 @@ final class OfflineRecognizerRunner: @unchecked Sendable {
                         itn: true,
                         hotwords: ""
                     )
-                    modelConfig = sherpaOnnxOfflineModelConfig(
+                    let modelConfig = sherpaOnnxOfflineModelConfig(
                         tokens: "",
                         numThreads: spec.numThreads,
                         provider: "cpu",
                         debug: 0,
                         funasrNano: funasr
                     )
+                    var config = sherpaOnnxOfflineRecognizerConfig(
+                        featConfig: featConfig,
+                        modelConfig: modelConfig,
+                        decodingMethod: "greedy_search"
+                    )
+                    self.recognizer = SherpaOnnxOfflineRecognizer(config: &config)
 
                 case .senseVoice:
                     let sv = sherpaOnnxOfflineSenseVoiceModelConfig(
@@ -120,21 +131,20 @@ final class OfflineRecognizerRunner: @unchecked Sendable {
                         language: "auto",
                         useInverseTextNormalization: true
                     )
-                    modelConfig = sherpaOnnxOfflineModelConfig(
+                    let modelConfig = sherpaOnnxOfflineModelConfig(
                         tokens: dir.appendingPathComponent("tokens.txt").path,
                         numThreads: spec.numThreads,
                         provider: "cpu",
                         debug: 0,
                         senseVoice: sv
                     )
+                    var config = sherpaOnnxOfflineRecognizerConfig(
+                        featConfig: featConfig,
+                        modelConfig: modelConfig,
+                        decodingMethod: "greedy_search"
+                    )
+                    self.recognizer = SherpaOnnxOfflineRecognizer(config: &config)
                 }
-
-                var config = sherpaOnnxOfflineRecognizerConfig(
-                    featConfig: featConfig,
-                    modelConfig: modelConfig,
-                    decodingMethod: "greedy_search"
-                )
-                self.recognizer = SherpaOnnxOfflineRecognizer(config: &config)
                 self.loadedSpec = spec
                 let elapsed = Int((CFAbsoluteTimeGetCurrent() - t0) * 1000.0)
                 AppLogger.log("INFO", "Loaded \(spec.model.displayName) (threads=\(spec.numThreads)) in \(elapsed) ms")
