@@ -1,0 +1,78 @@
+name: Build Unsigned iOS IPA
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-ipa:
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Select Xcode
+        run: |
+          echo "Available Xcodes:"
+          ls -d /Applications/Xcode*.app || true
+          xcodebuild -version
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Resolve Swift Package dependencies
+        run: |
+          xcodebuild -resolvePackageDependencies \
+            -project LocalVoice.xcodeproj \
+            -scheme LocalVoice
+
+      - name: Build unsigned Release app for iphoneos
+        run: |
+          xcodebuild build \
+            -project LocalVoice.xcodeproj \
+            -scheme LocalVoice \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGN_ENTITLEMENTS=""
+
+      - name: Package unsigned IPA
+        run: |
+          APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/LocalVoice.app"
+          test -d "$APP_PATH"
+          rm -rf build/Payload LocalVoice.ipa
+          mkdir -p build/Payload
+          cp -R "$APP_PATH" build/Payload/
+          (cd build && zip -qry ../LocalVoice.ipa Payload)
+          ls -lh LocalVoice.ipa
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LocalVoice-unsigned-ipa
+          path: LocalVoice.ipa
+          retention-days: 30
+
+      - name: Publish rolling prerelease for easy iPhone download
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest-build
+          name: LocalVoice Latest Build
+          prerelease: true
+          make_latest: "true"
+          files: LocalVoice.ipa
+          body: |
+            Unsigned iOS IPA built automatically from `${{ github.sha }}`.
+            Install via SideStore / AltStore on iPhone (iOS 17+).

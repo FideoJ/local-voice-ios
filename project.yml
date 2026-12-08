@@ -1,0 +1,55 @@
+name: LocalVoice
+options:
+  bundleIdPrefix: io.github.fideoj
+  deploymentTarget:
+    iOS: "17.0"
+  xcodeVersion: "16.0"
+  generateEmptyDirectories: true
+
+packages:
+  sherpa-onnx:
+    url: https://github.com/k2-fsa/sherpa-onnx
+    exactVersion: 2.0.3
+
+targets:
+  LocalVoice:
+    type: application
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: Sources/LocalVoice
+    dependencies:
+      - package: sherpa-onnx
+        product: sherpa-onnx
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.github.fideoj.localvoice
+        PRODUCT_NAME: LocalVoice
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        SWIFT_VERSION: "5.9"
+        SWIFT_STRICT_CONCURRENCY: minimal
+        TARGETED_DEVICE_FAMILY: "1"
+        SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO
+        GENERATE_INFOPLIST_FILE: NO
+        INFOPLIST_FILE: Sources/LocalVoice/Info.plist
+        ENABLE_USER_SCRIPT_SANDBOXING: NO
+        DEAD_CODE_STRIPPING: YES
+        OTHER_LDFLAGS:
+          - "$(inherited)"
+          - "-lc++"
+    info:
+      path: Sources/LocalVoice/Info.plist
+      properties:
+        CFBundleDisplayName: LocalVoice
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        UILaunchScreen: {}
+        UIApplicationSupportsIndirectInputEvents: true
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+        NSMicrophoneUsageDescription: "LocalVoice 需要麦克风权限用于本地离线语音转文字，所有音频仅在设备端处理，不会上传。"
+        CFBundleURLTypes:
+          - CFBundleURLName: io.github.fideoj.localvoice
+            CFBundleURLSchemes:
+              - localvoice

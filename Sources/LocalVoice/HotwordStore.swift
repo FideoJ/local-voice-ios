@@ -1,0 +1,108 @@
+import Foundation
+
+struct HotwordRule: Identifiable, Codable, Equatable {
+    var id: UUID = UUID()
+    var source: String
+    var target: String
+    var isRegex: Bool = false
+}
+
+@MainActor
+final class HotwordStore: ObservableObject {
+    @Published var rules: [HotwordRule] = [] {
+        didSet { save() }
+    }
+
+    private let storageKey = "local_voice_hotword_rules_v1"
+
+    static let defaultRules: [HotwordRule] = [
+        HotwordRule(source: "t3 code", target: "T3 Code"),
+        HotwordRule(source: "t 3 code", target: "T3 Code"),
+        HotwordRule(source: "t3code", target: "T3 Code"),
+        HotwordRule(source: "claude code", target: "Claude Code"),
+        HotwordRule(source: "git lab", target: "GitLab"),
+        HotwordRule(source: "git hub", target: "GitHub"),
+        HotwordRule(source: "pie test", target: "pytest"),
+        HotwordRule(source: "pi test", target: "pytest"),
+        HotwordRule(source: "派森", target: "Python"),
+        HotwordRule(source: "docker", target: "Docker"),
+        HotwordRule(source: "kubernetes", target: "Kubernetes"),
+        HotwordRule(source: "k8s", target: "K8s"),
+        HotwordRule(source: "sense voice", target: "SenseVoice"),
+        HotwordRule(source: "sherpa onnx", target: "sherpa-onnx"),
+        HotwordRule(source: "swift ui", target: "SwiftUI"),
+        HotwordRule(source: "x code", target: "Xcode"),
+        HotwordRule(source: "gra fana", target: "Grafana"),
+        HotwordRule(source: "\\bP\\s*R\\b", target: "PR", isRegex: true),
+        HotwordRule(source: "\\bM\\s*R\\b", target: "MR", isRegex: true),
+        HotwordRule(source: "\\bC\\s*I\\b", target: "CI", isRegex: true),
+        HotwordRule(source: "\\bA\\s*P\\s*I\\b", target: "API", isRegex: true),
+    ]
+
+    init() {
+        load()
+    }
+
+    private func load() {
+        if let data = UserDefaults.standard.data(forKey: storageKey),
+           let decoded = try? JSONDecoder().decode([HotwordRule].self, from: data) {
+            rules = decoded
+        } else {
+            rules = Self.defaultRules
+        }
+    }
+
+    private func save() {
+        if let data = try? JSONEncoder().encode(rules) {
+            UserDefaults.standard.set(data, forKey: storageKey)
+        }
+    }
+
+    func resetDefaults() {
+        rules = Self.defaultRules
+    }
+
+    func add(source: String, target: String, isRegex: Bool = false) {
+        let s = source.trimmingCharacters(in: .whitespacesAndNewlines)
+        let t = target.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty, !t.isEmpty else { return }
+        rules.insert(HotwordRule(source: s, target: t, isRegex: isRegex), at: 0)
+    }
+
+    func apply(to rawText: String) -> String {
+        // Strip SenseVoice metadata tags like <|zh|><|NEUTRAL|><|Speech|><|withitn|>
+        var out = rawText.replacingOccurrences(
+            of: #"<\|[^|]+\|>"#,
+            with: "",
+            options: .regularExpression
+        ).trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // Exact rules sorted longest-first
+        let exactRules = rules
+            .filter { !$0.isRegex && !$0.source.isEmpty }
+            .sorted { $0.source.count > $1.source.count }
+
+        for rule in exactRules {
+            let escaped = NSRegularExpression.escapedPattern(for: rule.source)
+            let isASCII = rule.source.unicodeScalars.allSatisfy { $0.isASCII }
+            let pattern = isASCII
+                ? "(?<![A-Za-z0-9_])\(escaped)(?![A-Za-z0-9_])"
+                : escaped
+            if let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) {
+                let range = NSRange(out.startIndex..., in: out)
+                let template = NSRegularExpression.escapedTemplate(for: rule.target)
+                out = regex.stringByReplacingMatches(in: out, options: [], range: range, withTemplate: template)
+            }
+        }
+
+        // Regex rules
+        for rule in rules where rule.isRegex && !rule.source.isEmpty {
+            if let regex = try? NSRegularExpression(pattern: rule.source, options: [.caseInsensitive]) {
+                let range = NSRange(out.startIndex..., in: out)
+                out = regex.stringByReplacingMatches(in: out, options: [], range: range, withTemplate: rule.target)
+            }
+        }
+
+        return out.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
