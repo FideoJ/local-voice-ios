@@ -178,25 +178,33 @@ final class HotwordStore: ObservableObject {
         return out.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    /// Conservative removal of standalone hesitation fillers ("嗯，" "呃，" "啊，" "那个，")
-    /// while avoiding any damage to normal words or English terms.
+    /// Conservative removal of hesitation fillers ("嗯啊", "哎", "呃", "那个", "就是说", "然后呢")
+    /// and choppy pause punctuation without altering real semantics or English terms.
     private static func stripChineseFillers(_ text: String) -> String {
         var s = text
         let patterns: [(String, String)] = [
-            // Leading hesitation particles followed by comma/pause
-            (#"^(?:嗯+|呃+|额+|啊+|哦+|那个|就是说)[，,、。\s]+"#, ""),
-            // Mid-sentence isolated hesitation particles surrounded by punctuation
-            (#"([，,。！？；;])(?:嗯+|呃+|额+|啊+|那个)[，,、]+"#, "$1"),
-            // Collapse duplicate Chinese commas or periods
+            // 1. Collapse spoken hesitation stutters (e.g. "那个，那个" -> "那个")
+            (#"(那个|这个|就是|然后|就是说)[，,、\s]+\1(?=[，,、\s]|$)"#, "$1"),
+            // 2. Leading hesitation particles followed by comma/pause (keep expressive 啊？/哎！)
+            (#"^(?:嗯+啊*|呃+啊*|额+啊*|啊+|哎+|唉+|诶+|欸+|哦+|嘶+|那个|就是说|然后呢|怎么说呢)[，,、。\s]+"#, ""),
+            // 3. Mid-sentence isolated hesitation particles surrounded by punctuation
+            (#"([，,。！？；;、])\s*(?:嗯+啊*|呃+啊*|额+啊*|啊+|哎+|唉+|诶+|欸+|哦+|嘶+|那个|就是说|然后呢|怎么说呢)(?=[，,、。！？；;])"#, "$1"),
+            // 4. Trailing isolated filler after comma/pause before sentence end
+            (#"[，,、\s]+(?:嗯+啊*|呃+啊*|额+|哎+|唉+|诶+|欸+|哦+)(?=[。！？]?$)"#, ""),
+            // 5. Collapse redundant / choppy pause punctuation
+            (#"[，,、]+([。！？])"#, "$1"),
             (#"[，,]{2,}"#, "，"),
+            (#"[、]{2,}"#, "、"),
             (#"[。]{2,}"#, "。"),
-            // Remove stray leading punctuation left behind
             (#"^[，,、；;\s]+"#, ""),
         ]
-        for (pat, repl) in patterns {
-            if let regex = try? NSRegularExpression(pattern: pat, options: []) {
-                let range = NSRange(s.startIndex..., in: s)
-                s = regex.stringByReplacingMatches(in: s, options: [], range: range, withTemplate: repl)
+        // Run twice so chained fillers like "嗯啊，哎，那个，..." are cleaned cleanly
+        for _ in 0..<2 {
+            for (pat, repl) in patterns {
+                if let regex = try? NSRegularExpression(pattern: pat, options: []) {
+                    let range = NSRange(s.startIndex..., in: s)
+                    s = regex.stringByReplacingMatches(in: s, options: [], range: range, withTemplate: repl)
+                }
             }
         }
         return s.trimmingCharacters(in: .whitespacesAndNewlines)

@@ -11,7 +11,7 @@ struct LogsView: View {
             List {
                 Section {
                     Toggle("自动复制到剪贴板", isOn: $controller.autoCopyToClipboard)
-                    Toggle("自动清理口头禅（嗯/呃/那个）", isOn: $controller.removeFillers)
+                    Toggle("去口语润色（去嗯啊/哎/多余停顿）", isOn: $controller.removeFillers)
                     Toggle("强制使用 iPhone 内置麦", isOn: $controller.preferBuiltInMic)
                     Toggle("后台完成时发送通知横幅", isOn: $controller.backgroundNotificationsEnabled)
                     VStack(alignment: .leading, spacing: 4) {
