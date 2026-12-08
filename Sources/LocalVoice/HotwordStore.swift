@@ -9,11 +9,38 @@ struct HotwordRule: Identifiable, Codable, Equatable {
 
 @MainActor
 final class HotwordStore: ObservableObject {
-    @Published var rules: [HotwordRule] = [] {
-        didSet { save() }
+    /// Native LLM decoder hotwords (directly injected into Qwen3-ASR / FunASR-Nano prompt).
+    @Published var promptHotwords: [String] = [] {
+        didSet { savePromptHotwords() }
     }
 
-    private let storageKey = "local_voice_hotword_rules_v1"
+    /// Post-processing exact/regex cleanup rules (works for all models).
+    @Published var rules: [HotwordRule] = [] {
+        didSet { saveRules() }
+    }
+
+    private let promptStorageKey = "local_voice_prompt_hotwords_v1"
+    private let rulesStorageKey = "local_voice_hotword_rules_v1"
+
+    static let defaultPromptHotwords: [String] = [
+        "T3 Code",
+        "Claude Code",
+        "GitLab",
+        "GitHub",
+        "pytest",
+        "Python",
+        "Docker",
+        "Kubernetes",
+        "Grafana",
+        "SwiftUI",
+        "Xcode",
+        "SideStore",
+        "sherpa-onnx",
+        "Qwen3-ASR",
+        "SenseVoice",
+        "API",
+        "CI/CD",
+    ]
 
     static let defaultRules: [HotwordRule] = [
         HotwordRule(source: "t3 code", target: "T3 Code"),
@@ -44,7 +71,14 @@ final class HotwordStore: ObservableObject {
     }
 
     private func load() {
-        if let data = UserDefaults.standard.data(forKey: storageKey),
+        if let data = UserDefaults.standard.data(forKey: promptStorageKey),
+           let decoded = try? JSONDecoder().decode([String].self, from: data) {
+            promptHotwords = decoded
+        } else {
+            promptHotwords = Self.defaultPromptHotwords
+        }
+
+        if let data = UserDefaults.standard.data(forKey: rulesStorageKey),
            let decoded = try? JSONDecoder().decode([HotwordRule].self, from: data) {
             rules = decoded
         } else {
@@ -52,21 +86,55 @@ final class HotwordStore: ObservableObject {
         }
     }
 
-    private func save() {
+    private func savePromptHotwords() {
+        if let data = try? JSONEncoder().encode(promptHotwords) {
+            UserDefaults.standard.set(data, forKey: promptStorageKey)
+        }
+    }
+
+    private func saveRules() {
         if let data = try? JSONEncoder().encode(rules) {
-            UserDefaults.standard.set(data, forKey: storageKey)
+            UserDefaults.standard.set(data, forKey: rulesStorageKey)
         }
     }
 
     func resetDefaults() {
+        promptHotwords = Self.defaultPromptHotwords
         rules = Self.defaultRules
     }
 
-    func add(source: String, target: String, isRegex: Bool = false) {
+    func addPromptHotword(_ term: String) {
+        let cleaned = term
+            .replacingOccurrences(of: ",", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return }
+        if !promptHotwords.contains(where: { $0.caseInsensitiveCompare(cleaned) == .orderedSame }) {
+            promptHotwords.insert(cleaned, at: 0)
+        }
+    }
+
+    func addRule(source: String, target: String, isRegex: Bool = false) {
         let s = source.trimmingCharacters(in: .whitespacesAndNewlines)
         let t = target.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !s.isEmpty, !t.isEmpty else { return }
         rules.insert(HotwordRule(source: s, target: t, isRegex: isRegex), at: 0)
+    }
+
+    /// Comma-separated hotwords for Qwen3-ASR / FunASR-Nano native prompt biasing.
+    /// Keep concise so prompt tokens do not crowd out audio KV cache (max_total_len=512).
+    var llmHotwordsCSV: String {
+        var result: [String] = []
+        var charBudget = 0
+        for term in promptHotwords {
+            let t = term.replacingOccurrences(of: ",", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !t.isEmpty else { continue }
+            if result.count >= 25 || charBudget + t.count > 240 {
+                break
+            }
+            result.append(t)
+            charBudget += t.count + 1
+        }
+        return result.joined(separator: ",")
     }
 
     func apply(to rawText: String) -> String {
