@@ -317,33 +317,38 @@ final class KeyboardViewController: UIInputViewController {
             cachedRemoteText = payload.text
         }
 
+        var justInserted = false
+        if autoInsertIfFresh && !payload.id.isEmpty && !payload.text.isEmpty {
+            let lastId = UserDefaults.standard.string(forKey: Self.lastInsertedKey) ?? ""
+            let age = Date().timeIntervalSince1970 - payload.ts
+            if payload.id != lastId && age < 25.0 {
+                UserDefaults.standard.set(payload.id, forKey: Self.lastInsertedKey)
+                insertTextAndRemember(payload.text)
+                justInserted = true
+            }
+        }
+
         switch payload.state {
         case "recording":
-            statusLabel.text = "🔴 正在离线录音中…"
+            statusLabel.text = justInserted ? "🔴 已上屏一段 · 继续聆听中…" : "🔴 正在离线录音中…"
             statusLabel.textColor = .systemRed
-            previewLabel.text = "说完停顿片刻，或再按一次操作按钮自动上屏"
+            previewLabel.text = justInserted ? payload.text : "说完停顿约 1 秒可自动分段上屏，再按操作按钮结束"
             mainActionButton.configuration?.baseBackgroundColor = .systemRed
         case "transcribing":
             statusLabel.text = "⏳ 本地离线推理中…"
             statusLabel.textColor = .systemOrange
-            previewLabel.text = "即将自动写入输入框"
+            previewLabel.text = justInserted ? payload.text : "即将自动写入输入框"
             mainActionButton.configuration?.baseBackgroundColor = .systemOrange
         default:
             mainActionButton.configuration?.baseBackgroundColor = .systemBlue
-            if !payload.id.isEmpty && !payload.text.isEmpty {
-                let lastId = UserDefaults.standard.string(forKey: Self.lastInsertedKey) ?? ""
-                let age = Date().timeIntervalSince1970 - payload.ts
-                if autoInsertIfFresh && payload.id != lastId && age < 25.0 {
-                    UserDefaults.standard.set(payload.id, forKey: Self.lastInsertedKey)
-                    insertTextAndRemember(payload.text)
-                    statusLabel.text = "✅ 已自动上屏（\(payload.model.isEmpty ? "LocalVoice" : payload.model)）"
-                    statusLabel.textColor = .systemGreen
-                    previewLabel.text = payload.text
-                } else {
-                    statusLabel.text = "按侧边操作按钮直接说话（自动上屏）"
-                    statusLabel.textColor = .secondaryLabel
-                    previewLabel.text = "最近：\(payload.text)"
-                }
+            if justInserted {
+                statusLabel.text = "✅ 已自动上屏（\(payload.model.isEmpty ? "LocalVoice" : payload.model)）"
+                statusLabel.textColor = .systemGreen
+                previewLabel.text = payload.text
+            } else if !payload.text.isEmpty {
+                statusLabel.text = "按侧边操作按钮直接说话（自动上屏）"
+                statusLabel.textColor = .secondaryLabel
+                previewLabel.text = "最近：\(payload.text)"
             } else {
                 statusLabel.text = "按侧边操作按钮直接说话（自动上屏）"
                 statusLabel.textColor = .secondaryLabel

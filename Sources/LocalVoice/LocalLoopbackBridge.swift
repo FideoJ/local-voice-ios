@@ -52,14 +52,18 @@ final class LocalLoopbackBridge: @unchecked Sendable {
     }
 
     @discardableResult
-    func publishResult(text: String, model: String) -> String {
+    func publishResult(text: String, model: String, keepState: String? = nil) -> String {
         let id = UUID().uuidString
         stateLock.lock()
         latestId = id
         latestText = text
         latestTimestamp = Date().timeIntervalSince1970
         latestModel = model
-        currentState = "idle"
+        if let keepState {
+            currentState = keepState
+        } else {
+            currentState = "idle"
+        }
         stateLock.unlock()
 
         postDarwinNotification(Self.resultReadyNotification)

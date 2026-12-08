@@ -27,8 +27,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: io.github.fideoj.localvoice
         PRODUCT_NAME: LocalVoice
-        MARKETING_VERSION: "0.4.0"
-        CURRENT_PROJECT_VERSION: "5"
+        MARKETING_VERSION: "0.4.1"
+        CURRENT_PROJECT_VERSION: "6"
         SWIFT_VERSION: "5.9"
         SWIFT_STRICT_CONCURRENCY: minimal
         TARGETED_DEVICE_FAMILY: "1"
@@ -75,8 +75,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: io.github.fideoj.localvoice.keyboard
         PRODUCT_NAME: LocalVoiceKeyboard
-        MARKETING_VERSION: "0.4.0"
-        CURRENT_PROJECT_VERSION: "5"
+        MARKETING_VERSION: "0.4.1"
+        CURRENT_PROJECT_VERSION: "6"
         SWIFT_VERSION: "5.9"
         SWIFT_STRICT_CONCURRENCY: minimal
         TARGETED_DEVICE_FAMILY: "1"

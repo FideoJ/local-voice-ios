@@ -64,6 +64,13 @@ final class AudioSampleBuffer: @unchecked Sendable {
         lock.unlock()
         return copy
     }
+
+    var count: Int {
+        lock.lock()
+        let c = samples.count
+        lock.unlock()
+        return c
+    }
 }
 
 struct RecognizerLoadSpec: Equatable, Sendable {
@@ -279,6 +286,9 @@ final class VoiceController: ObservableObject {
     @Published var removeFillers: Bool = true {
         didSet { UserDefaults.standard.set(removeFillers, forKey: "lv_remove_fillers") }
     }
+    @Published var sentenceStreamingEnabled: Bool = true {
+        didSet { UserDefaults.standard.set(sentenceStreamingEnabled, forKey: "lv_sentence_streaming") }
+    }
     @Published var backgroundNotificationsEnabled: Bool = false {
         didSet {
             UserDefaults.standard.set(backgroundNotificationsEnabled, forKey: "lv_bg_notify")
@@ -303,6 +313,15 @@ final class VoiceController: ObservableObject {
     private var noiseFloorRMS: Float = 0.004
     private var noiseSampleCount: Int = 0
     private var allowTimerAutoStop: Bool = true
+    private var allowSentenceStreaming: Bool = false
+    private var recordingSessionId = UUID()
+    private var streamedSegments: [String] = []
+    private var streamedRawSegments: [String] = []
+    private var streamedDurationSec: Double = 0
+    private var streamedInferenceMs: Int = 0
+    private var baseTextBeforeSession: String = ""
+    private var isFlushingSegment: Bool = false
+    private var pendingSegmentFlushTask: Task<Void, Never>?
     private var memoryWarningObserver: NSObjectProtocol?
     private let historyKey = "local_voice_history_v1"
 
@@ -314,6 +333,7 @@ final class VoiceController: ObservableObject {
         if ud.object(forKey: "lv_hold_to_talk") != nil { holdToTalkMode = ud.bool(forKey: "lv_hold_to_talk") }
         if ud.object(forKey: "lv_append_mode") != nil { appendMode = ud.bool(forKey: "lv_append_mode") }
         if ud.object(forKey: "lv_remove_fillers") != nil { removeFillers = ud.bool(forKey: "lv_remove_fillers") }
+        if ud.object(forKey: "lv_sentence_streaming") != nil { sentenceStreamingEnabled = ud.bool(forKey: "lv_sentence_streaming") }
         if ud.object(forKey: "lv_bg_notify") != nil { backgroundNotificationsEnabled = ud.bool(forKey: "lv_bg_notify") }
         let savedTimeout = ud.double(forKey: "lv_silence_timeout")
         if savedTimeout >= 0.8 && savedTimeout <= 4.0 {
@@ -398,7 +418,7 @@ final class VoiceController: ObservableObject {
         } else if case .starting = status {
             pendingStartAction = .stop
         } else {
-            await startRecording(allowAutoStop: true)
+            await startRecording(allowAutoStop: true, allowStreaming: !autoStopOnSilence)
         }
     }
 
@@ -414,9 +434,9 @@ final class VoiceController: ObservableObject {
         if case .transcribing = status {
             return BackgroundIntentOutcome(text: "", dialog: "正在离线识别上一条语音…")
         }
-        let started = await startRecording(allowAutoStop: false)
+        let started = await startRecording(allowAutoStop: false, allowStreaming: true)
         if started {
-            return BackgroundIntentOutcome(text: "", dialog: "正在录音，说完再按一次操作按钮结束")
+            return BackgroundIntentOutcome(text: "", dialog: "正在录音，停顿可分段上屏，说完再按一次结束")
         }
         if case .error(let msg) = status {
             return BackgroundIntentOutcome(text: "", dialog: msg)
@@ -480,7 +500,7 @@ final class VoiceController: ObservableObject {
     }
 
     @discardableResult
-    func startRecording(allowAutoStop: Bool = true) async -> Bool {
+    func startRecording(allowAutoStop: Bool = true, allowStreaming: Bool = false) async -> Bool {
         if case .recording = status { return true }
         if case .starting = status { return true }
         if case .transcribing = status { return false }
@@ -547,6 +567,15 @@ final class VoiceController: ObservableObject {
             silenceProgress = 0
             waveformBars = Array(repeating: 0.08, count: 24)
             allowTimerAutoStop = allowAutoStop
+            allowSentenceStreaming = allowStreaming
+            recordingSessionId = UUID()
+            streamedSegments = []
+            streamedRawSegments = []
+            streamedDurationSec = 0
+            streamedInferenceMs = 0
+            baseTextBeforeSession = appendMode ? latestText : ""
+            isFlushingSegment = false
+            pendingSegmentFlushTask = nil
 
             let bufferRef = self.sampleBuffer
             inputNode.installTap(onBus: 0, bufferSize: 2048, format: inputFormat) { [weak self] pcmBuffer, _ in
@@ -634,6 +663,15 @@ final class VoiceController: ObservableObject {
                             AppLogger.shared.info("Silence detected (\(String(format: "%.1f", self.silenceTimeoutSec))s), auto-stopping")
                             await self.stopAndTranscribe()
                         }
+                    } else if self.allowSentenceStreaming && self.sentenceStreamingEnabled && !self.isFlushingSegment && self.hasHeardSpeech,
+                              let lastSpeech = self.lastSpeechDate {
+                        self.silenceProgress = 0
+                        let bufferedSec = Double(self.sampleBuffer.count) / 16000.0
+                        let quietFor = Date().timeIntervalSince(lastSpeech)
+                        let segPause = max(0.9, min(1.3, self.silenceTimeoutSec * 0.75))
+                        if (bufferedSec >= 1.8 && quietFor >= segPause) || bufferedSec >= 18.0 {
+                            self.triggerSegmentFlush(sessionId: self.recordingSessionId)
+                        }
                     } else {
                         self.silenceProgress = 0
                     }
@@ -648,18 +686,87 @@ final class VoiceController: ObservableObject {
         }
     }
 
+    private func triggerSegmentFlush(sessionId: UUID) {
+        let segSamples = sampleBuffer.drain()
+        hasHeardSpeech = false
+        lastSpeechDate = nil
+        let segDuration = Double(segSamples.count) / 16000.0
+        guard segDuration >= 0.35 else { return }
+
+        let processed = Self.preprocessAudio(segSamples)
+        guard processed.rawPeak > 0.003 else { return }
+
+        isFlushingSegment = true
+        let chunks = Self.splitIntoChunks(processed.samples, sampleRate: 16000, maxChunkSec: 22.0, minChunkSec: 14.0)
+        let hotwordsCSV = hotwordStore.llmHotwordsCSV
+        let activeModel = modelManager.selectedModel
+        let stripFillers = removeFillers
+        let prevTask = pendingSegmentFlushTask
+
+        pendingSegmentFlushTask = Task { @MainActor [weak self] in
+            await prevTask?.value
+            guard let self else { return }
+            defer { self.isFlushingSegment = false }
+            guard self.recordingSessionId == sessionId else { return }
+
+            do {
+                if let loadTask = self.pendingModelLoadTask {
+                    try await loadTask.value
+                    self.pendingModelLoadTask = nil
+                } else {
+                    try await self.runner.load(spec: self.currentLoadSpec())
+                }
+                let (rawText, ms) = try await self.runner.decode(
+                    chunks: chunks,
+                    sampleRate: 16000,
+                    hotwordsCSV: hotwordsCSV
+                )
+                guard self.recordingSessionId == sessionId else { return }
+                let segText = self.hotwordStore.apply(to: rawText, removeFillers: stripFillers)
+                AppLogger.shared.info("[Stream \(activeModel.displayName)] \(String(format: "%.2f", segDuration))s in \(ms)ms | seg=\(segText)")
+                if !segText.isEmpty {
+                    self.streamedSegments.append(segText)
+                    self.streamedRawSegments.append(rawText)
+                    self.streamedDurationSec += segDuration
+                    self.streamedInferenceMs += ms
+                    let joined = self.streamedSegments.joined()
+                    if !self.baseTextBeforeSession.isEmpty && self.appendMode {
+                        let sep = self.baseTextBeforeSession.hasSuffix("\n") ? "" : " "
+                        self.latestText = self.baseTextBeforeSession + sep + joined
+                    } else {
+                        self.latestText = joined
+                    }
+                    // Keep state as "recording" so keyboard inserts this sentence live while mic stays open
+                    LocalLoopbackBridge.shared.publishResult(
+                        text: segText,
+                        model: activeModel.displayName,
+                        keepState: "recording"
+                    )
+                }
+            } catch {
+                AppLogger.shared.warn("Live segment decode skipped: \(error.localizedDescription)")
+            }
+        }
+    }
+
     func cancelRecording() {
         if case .starting = status {
             pendingStartAction = .cancel
             return
         }
         guard case .recording = status else { return }
+        recordingSessionId = UUID()
         meterTimer?.invalidate()
         meterTimer = nil
         audioEngine?.inputNode.removeTap(onBus: 0)
         audioEngine?.stop()
         audioEngine = nil
         _ = sampleBuffer.drain()
+        streamedSegments = []
+        streamedRawSegments = []
+        streamedDurationSec = 0
+        streamedInferenceMs = 0
+        isFlushingSegment = false
         audioLevel = 0
         silenceProgress = 0
         waveformBars = Array(repeating: 0.08, count: 24)
@@ -705,67 +812,92 @@ final class VoiceController: ObservableObject {
         audioLevel = 0
         silenceProgress = 0
         waveformBars = Array(repeating: 0.08, count: 24)
-        let duration = Double(rawSamples.count) / 16000.0
-        guard duration >= 0.25 else {
-            AppLogger.shared.warn("Ignored short recording (\(String(format: "%.2f", duration))s)")
-            status = .idle
-            LocalLoopbackBridge.shared.updateState("idle")
-            showToast("录音时间太短")
-            return ""
-        }
 
-        let processed = Self.preprocessAudio(rawSamples)
-        guard processed.rawPeak > 0.003 else {
-            AppLogger.shared.warn(String(format: "Ignored silent recording (%.2fs, peak=%.5f)", duration, processed.rawPeak))
-            status = .idle
-            LocalLoopbackBridge.shared.updateState("idle")
-            showToast("未检测到声音")
-            return ""
-        }
+        let tailDuration = Double(rawSamples.count) / 16000.0
+        let tailProcessed = Self.preprocessAudio(rawSamples)
+        let hasValidTail = tailDuration >= 0.25 && tailProcessed.rawPeak > 0.003
 
-        let chunks = Self.splitIntoChunks(processed.samples, sampleRate: 16000, maxChunkSec: 22.0, minChunkSec: 14.0)
         let hotwordsCSV = hotwordStore.llmHotwordsCSV
         let activeModel = modelManager.selectedModel
 
         status = .transcribing
         LocalLoopbackBridge.shared.updateState("transcribing")
+
+        // Wait for any in-flight live segment flush to finish in strict order
+        if let flushTask = pendingSegmentFlushTask {
+            await flushTask.value
+            pendingSegmentFlushTask = nil
+        }
+
+        if !hasValidTail && streamedSegments.isEmpty {
+            AppLogger.shared.warn("Ignored short/silent recording (\(String(format: "%.2f", tailDuration))s)")
+            status = .idle
+            LocalLoopbackBridge.shared.updateState("idle")
+            showToast(tailDuration < 0.25 ? "录音时间太短" : "未检测到声音")
+            return ""
+        }
+
         do {
-            // Ensure parallel model load has finished before decoding
-            if let loadTask = pendingModelLoadTask {
-                try await loadTask.value
-                pendingModelLoadTask = nil
-            } else {
-                try await runner.load(spec: currentLoadSpec())
+            var tailFinalText = ""
+            var tailRawText = ""
+            var tailMs = 0
+
+            if hasValidTail {
+                let chunks = Self.splitIntoChunks(tailProcessed.samples, sampleRate: 16000, maxChunkSec: 22.0, minChunkSec: 14.0)
+                if let loadTask = pendingModelLoadTask {
+                    try await loadTask.value
+                    pendingModelLoadTask = nil
+                } else {
+                    try await runner.load(spec: currentLoadSpec())
+                }
+
+                let decoded = try await runner.decode(
+                    chunks: chunks,
+                    sampleRate: 16000,
+                    hotwordsCSV: hotwordsCSV
+                )
+                tailRawText = decoded.text
+                tailMs = decoded.inferenceMs
+                tailFinalText = hotwordStore.apply(to: tailRawText, removeFillers: removeFillers)
+                let durStr = String(format: "%.2f", tailDuration)
+                let p1 = String(format: "%.3f", Double(tailProcessed.rawPeak))
+                let p2 = String(format: "%.3f", Double(tailProcessed.finalPeak))
+                AppLogger.shared.info(
+                    "[\(activeModel.displayName)] \(durStr)s (\(chunks.count) chunk) peak=\(p1)->\(p2) in \(tailMs)ms | raw=\(tailRawText) | final=\(tailFinalText)"
+                )
             }
 
-            let (rawText, ms) = try await runner.decode(
-                chunks: chunks,
-                sampleRate: 16000,
-                hotwordsCSV: hotwordsCSV
-            )
-            let finalText = hotwordStore.apply(to: rawText, removeFillers: removeFillers)
-            let durStr = String(format: "%.2f", duration)
-            let p1 = String(format: "%.3f", Double(processed.rawPeak))
-            let p2 = String(format: "%.3f", Double(processed.finalPeak))
-            AppLogger.shared.info(
-                "[\(activeModel.displayName)] \(durStr)s (\(chunks.count) chunk) peak=\(p1)->\(p2) in \(ms)ms | raw=\(rawText) | final=\(finalText)"
-            )
+            var allFinal = streamedSegments
+            var allRaw = streamedRawSegments
+            if !tailFinalText.isEmpty {
+                allFinal.append(tailFinalText)
+                allRaw.append(tailRawText)
+            }
+            let combinedFinal = allFinal.joined()
+            let combinedRaw = allRaw.joined()
+            let totalDuration = streamedDurationSec + (hasValidTail ? tailDuration : 0)
+            let totalMs = streamedInferenceMs + tailMs
 
-            if !finalText.isEmpty {
+            streamedSegments = []
+            streamedRawSegments = []
+            streamedDurationSec = 0
+            streamedInferenceMs = 0
+
+            if !combinedFinal.isEmpty {
                 let outputText: String
-                if appendMode && !latestText.isEmpty && !isBackgroundFlow {
-                    let sep = latestText.hasSuffix("\n") ? "" : " "
-                    outputText = latestText + sep + finalText
+                if appendMode && !baseTextBeforeSession.isEmpty && !isBackgroundFlow {
+                    let sep = baseTextBeforeSession.hasSuffix("\n") ? "" : " "
+                    outputText = baseTextBeforeSession + sep + combinedFinal
                 } else {
-                    outputText = finalText
+                    outputText = combinedFinal
                 }
                 latestText = outputText
 
                 let entry = TranscriptEntry(
-                    text: finalText,
-                    rawText: rawText,
-                    durationSec: duration,
-                    inferenceMs: ms,
+                    text: combinedFinal,
+                    rawText: combinedRaw,
+                    durationSec: totalDuration,
+                    inferenceMs: totalMs,
                     modelName: activeModel.displayName
                 )
                 history.insert(entry, at: 0)
@@ -774,27 +906,32 @@ final class VoiceController: ObservableObject {
                 }
                 saveHistory()
 
-                let bridgeId = LocalLoopbackBridge.shared.publishResult(
-                    text: finalText,
-                    model: activeModel.displayName
-                )
+                // Publish only the unsent tail to keyboard (earlier segments were already streamed live)
+                var bridgeId = ""
+                if !tailFinalText.isEmpty {
+                    bridgeId = LocalLoopbackBridge.shared.publishResult(
+                        text: tailFinalText,
+                        model: activeModel.displayName
+                    )
+                } else {
+                    LocalLoopbackBridge.shared.updateState("idle")
+                }
 
                 if autoCopyToClipboard || isBackgroundFlow {
                     UIPasteboard.general.string = outputText
-                    showToast("已复制到剪贴板（\(ms) ms）")
+                    showToast("已复制到剪贴板（\(totalMs) ms）")
                 } else {
-                    showToast("识别完成（\(ms) ms）")
+                    showToast("识别完成（\(totalMs) ms）")
                 }
 
                 if isBackgroundFlow && backgroundNotificationsEnabled {
-                    postLocalCompletionNotification(text: finalText, ms: ms)
+                    postLocalCompletionNotification(text: combinedFinal, ms: totalMs)
                 }
 
                 triggerHaptic(.success)
                 status = .idle
 
-                // Give the keyboard extension a brief window to fetch over 127.0.0.1 before background task ends
-                if isBackgroundFlow {
+                if isBackgroundFlow && !bridgeId.isEmpty {
                     for _ in 0..<25 {
                         if LocalLoopbackBridge.shared.wasFetched(id: bridgeId) {
                             break
