@@ -38,6 +38,11 @@
 		<string>feishu</string>
 		<string>mobilenotes</string>
 	</array>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+	</dict>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>LocalVoice 需要麦克风权限用于本地离线语音转文字，所有音频仅在设备端处理，不会上传。</string>
 	<key>UIApplicationSupportsIndirectInputEvents</key>

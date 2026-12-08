@@ -321,6 +321,7 @@ final class VoiceController: ObservableObject {
         }
         loadHistory()
         setupMemoryWarningHandler()
+        LocalLoopbackBridge.shared.start()
     }
 
     private func setupMemoryWarningHandler() {
@@ -602,6 +603,8 @@ final class VoiceController: ObservableObject {
             self.recordingStartDate = Date()
             self.recordingSeconds = 0
             self.status = .recording
+            LocalLoopbackBridge.shared.start()
+            LocalLoopbackBridge.shared.updateState("recording")
 
             triggerHaptic(.start)
             AppLogger.shared.info("Recording started [\(modelManager.selectedModel.displayName)] mic=\(routeName) (\(Int(inputFormat.sampleRate))Hz -> 16000Hz)")
@@ -662,6 +665,7 @@ final class VoiceController: ObservableObject {
         waveformBars = Array(repeating: 0.08, count: 24)
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         status = .idle
+        LocalLoopbackBridge.shared.updateState("idle")
         triggerHaptic(.cancel)
         showToast("已取消录音")
         AppLogger.shared.info("Recording cancelled by user")
@@ -705,6 +709,7 @@ final class VoiceController: ObservableObject {
         guard duration >= 0.25 else {
             AppLogger.shared.warn("Ignored short recording (\(String(format: "%.2f", duration))s)")
             status = .idle
+            LocalLoopbackBridge.shared.updateState("idle")
             showToast("录音时间太短")
             return ""
         }
@@ -713,6 +718,7 @@ final class VoiceController: ObservableObject {
         guard processed.rawPeak > 0.003 else {
             AppLogger.shared.warn(String(format: "Ignored silent recording (%.2fs, peak=%.5f)", duration, processed.rawPeak))
             status = .idle
+            LocalLoopbackBridge.shared.updateState("idle")
             showToast("未检测到声音")
             return ""
         }
@@ -722,6 +728,7 @@ final class VoiceController: ObservableObject {
         let activeModel = modelManager.selectedModel
 
         status = .transcribing
+        LocalLoopbackBridge.shared.updateState("transcribing")
         do {
             // Ensure parallel model load has finished before decoding
             if let loadTask = pendingModelLoadTask {
@@ -767,6 +774,11 @@ final class VoiceController: ObservableObject {
                 }
                 saveHistory()
 
+                let bridgeId = LocalLoopbackBridge.shared.publishResult(
+                    text: finalText,
+                    model: activeModel.displayName
+                )
+
                 if autoCopyToClipboard || isBackgroundFlow {
                     UIPasteboard.general.string = outputText
                     showToast("已复制到剪贴板（\(ms) ms）")
@@ -780,15 +792,27 @@ final class VoiceController: ObservableObject {
 
                 triggerHaptic(.success)
                 status = .idle
+
+                // Give the keyboard extension a brief window to fetch over 127.0.0.1 before background task ends
+                if isBackgroundFlow {
+                    for _ in 0..<25 {
+                        if LocalLoopbackBridge.shared.wasFetched(id: bridgeId) {
+                            break
+                        }
+                        try? await Task.sleep(nanoseconds: 40_000_000)
+                    }
+                }
                 return outputText
             } else {
                 showToast("未识别到有效语音")
                 status = .idle
+                LocalLoopbackBridge.shared.updateState("idle")
                 return ""
             }
         } catch {
             AppLogger.shared.error("Transcription failed: \(error.localizedDescription)")
             status = .error("识别失败：\(error.localizedDescription)")
+            LocalLoopbackBridge.shared.updateState("idle")
             triggerHaptic(.error)
             return ""
         }

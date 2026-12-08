@@ -49,6 +49,12 @@ struct LogsView: View {
                         Text("如果遇到 iOS 后台剪贴板未更新，可在「快捷指令」里建一个 2 步指令：① 运行 LocalVoice 静默听写 → ② 拷贝结果至剪贴板，然后把该快捷指令绑到操作按钮。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
+                        Text("方式 C（免粘贴自动上屏 · 语音键盘扩展）：")
+                            .font(.caption.weight(.semibold))
+                            .padding(.top, 4)
+                        Text("1) SideStore 安装时选「Keep App Extensions」；2) 到 iPhone「设置 → 通用 → 键盘 → 键盘 → 添加新键盘」启用「LocalVoice 语音」并开启「允许完全访问」（仅用于本机 127.0.0.1 通信，不联网）；3) 在微信/小红书切到该键盘后按操作按钮说话，文字将直接自动上屏，无需按粘贴。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
                     .padding(.vertical, 2)
                 } header: {

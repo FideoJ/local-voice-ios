@@ -26,6 +26,15 @@
    - 第 2 步：`拷贝至剪贴板`（输入自动连接第 1 步的文本结果）；
    - 再把这个快捷指令绑到操作按钮，由系统快捷指令保证 100% 后台写入剪贴板，全程不离开当前输入界面。
 
+## 免粘贴自动上屏（可选：LocalVoice 语音键盘扩展）
+
+- 不影响你原有的苹果原生输入法，需要语音时点左下角地球仪切换到「LocalVoice 语音」，说完点一下「切回输入法」即可。
+- **无需 App Group，免费 Apple ID + SideStore 可用**：主 App 在后台完成离线识别后，通过本机回环 `127.0.0.1` + Darwin 通知毫秒级推送给键盘扩展，直接调用 `insertText()` 自动打进微信 / 小红书 / 飞书输入框。
+- **启用步骤**：
+  1. 用 SideStore 安装 `LocalVoice.ipa` 时，弹窗选择 **`Keep App Extensions`**（注：免费账号最多 3 个活跃 App ID，SideStore + LocalVoice + 键盘扩展刚好占满 3/3）；
+  2. 打开 iPhone **设置 → 通用 → 键盘 → 键盘 → 添加新键盘** → 选择 **LocalVoice 语音** → 点进去开启 **允许完全访问**（仅用于连接本机回环 `127.0.0.1`，不联网）；
+  3. 在任意 App 切换到「LocalVoice 语音」键盘，按侧边操作按钮说话即可**免跳转、免粘贴自动上屏**。
+
 ## 构建说明（纯 GitHub Actions，免本地 Xcode）
 
 推送代码至 `main` 分支后，`.github/workflows/build-ios.yml` 自动编译出未签名的 `LocalVoice.ipa` 并发布至 **Releases (`latest-build`)**，用 SideStore 覆盖安装即可（不会丢失已下载的模型与热词）。

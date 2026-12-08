@@ -21,12 +21,14 @@ targets:
     dependencies:
       - package: sherpa-onnx
         product: sherpa-onnx
+      - target: LocalVoiceKeyboard
+        embed: true
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: io.github.fideoj.localvoice
         PRODUCT_NAME: LocalVoice
-        MARKETING_VERSION: "0.3.1"
-        CURRENT_PROJECT_VERSION: "4"
+        MARKETING_VERSION: "0.4.0"
+        CURRENT_PROJECT_VERSION: "5"
         SWIFT_VERSION: "5.9"
         SWIFT_STRICT_CONCURRENCY: minimal
         TARGETED_DEVICE_FAMILY: "1"
@@ -50,6 +52,8 @@ targets:
           - UIInterfaceOrientationPortrait
         UIBackgroundModes:
           - audio
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
         LSApplicationQueriesSchemes:
           - weixin
           - lark
@@ -60,3 +64,25 @@ targets:
           - CFBundleURLName: io.github.fideoj.localvoice
             CFBundleURLSchemes:
               - localvoice
+
+  LocalVoiceKeyboard:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "18.0"
+    sources:
+      - path: Sources/LocalVoiceKeyboard
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.github.fideoj.localvoice.keyboard
+        PRODUCT_NAME: LocalVoiceKeyboard
+        MARKETING_VERSION: "0.4.0"
+        CURRENT_PROJECT_VERSION: "5"
+        SWIFT_VERSION: "5.9"
+        SWIFT_STRICT_CONCURRENCY: minimal
+        TARGETED_DEVICE_FAMILY: "1"
+        SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO
+        GENERATE_INFOPLIST_FILE: NO
+        INFOPLIST_FILE: Sources/LocalVoiceKeyboard/Info.plist
+        ENABLE_USER_SCRIPT_SANDBOXING: NO
+        SKIP_INSTALL: YES
+        APPLICATION_EXTENSION_API_ONLY: YES
