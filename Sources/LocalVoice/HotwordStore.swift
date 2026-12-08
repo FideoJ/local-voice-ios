@@ -137,13 +137,17 @@ final class HotwordStore: ObservableObject {
         return result.joined(separator: ",")
     }
 
-    func apply(to rawText: String) -> String {
+    func apply(to rawText: String, removeFillers: Bool = false) -> String {
         // Strip SenseVoice metadata tags like <|zh|><|NEUTRAL|><|Speech|><|withitn|>
         var out = rawText.replacingOccurrences(
             of: #"<\|[^|]+\|>"#,
             with: "",
             options: .regularExpression
         ).trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if removeFillers {
+            out = Self.stripChineseFillers(out)
+        }
 
         // Exact rules sorted longest-first
         let exactRules = rules
@@ -172,5 +176,29 @@ final class HotwordStore: ObservableObject {
         }
 
         return out.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Conservative removal of standalone hesitation fillers ("嗯，" "呃，" "啊，" "那个，")
+    /// while avoiding any damage to normal words or English terms.
+    private static func stripChineseFillers(_ text: String) -> String {
+        var s = text
+        let patterns: [(String, String)] = [
+            // Leading hesitation particles followed by comma/pause
+            (#"^(?:嗯+|呃+|额+|啊+|哦+|那个|就是说)[，,、。\s]+"#, ""),
+            // Mid-sentence isolated hesitation particles surrounded by punctuation
+            (#"([，,。！？；;])(?:嗯+|呃+|额+|啊+|那个)[，,、]+"#, "$1"),
+            // Collapse duplicate Chinese commas or periods
+            (#"[，,]{2,}"#, "，"),
+            (#"[。]{2,}"#, "。"),
+            // Remove stray leading punctuation left behind
+            (#"^[，,、；;\s]+"#, ""),
+        ]
+        for (pat, repl) in patterns {
+            if let regex = try? NSRegularExpression(pattern: pat, options: []) {
+                let range = NSRange(s.startIndex..., in: s)
+                s = regex.stringByReplacingMatches(in: s, options: [], range: range, withTemplate: repl)
+            }
+        }
+        return s.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }

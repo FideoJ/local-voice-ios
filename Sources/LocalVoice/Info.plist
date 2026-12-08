@@ -31,10 +31,21 @@
 	</array>
 	<key>CFBundleVersion</key>
 	<string>$(CURRENT_PROJECT_VERSION)</string>
+	<key>LSApplicationQueriesSchemes</key>
+	<array>
+		<string>weixin</string>
+		<string>lark</string>
+		<string>feishu</string>
+		<string>mobilenotes</string>
+	</array>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>LocalVoice 需要麦克风权限用于本地离线语音转文字，所有音频仅在设备端处理，不会上传。</string>
 	<key>UIApplicationSupportsIndirectInputEvents</key>
 	<true/>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>audio</string>
+	</array>
 	<key>UILaunchScreen</key>
 	<dict/>
 	<key>UISupportedInterfaceOrientations</key>

@@ -1,6 +1,8 @@
+import AudioToolbox
 import AVFoundation
 import Foundation
 import UIKit
+import UserNotifications
 
 #if canImport(SherpaOnnx)
 import SherpaOnnx
@@ -16,6 +18,27 @@ struct TranscriptEntry: Identifiable, Codable, Equatable {
     var durationSec: Double
     var inferenceMs: Int
     var modelName: String? = nil
+}
+
+struct BackgroundIntentOutcome: Sendable {
+    let text: String
+    let dialog: String
+}
+
+struct QuickReturnApp: Identifiable {
+    let id: String
+    let title: String
+    let scheme: String
+    let icon: String
+
+    var url: URL? { URL(string: "\(scheme)://") }
+
+    static let candidates: [QuickReturnApp] = [
+        QuickReturnApp(id: "weixin", title: "微信", scheme: "weixin", icon: "message.fill"),
+        QuickReturnApp(id: "feishu", title: "飞书", scheme: "feishu", icon: "paperplane.fill"),
+        QuickReturnApp(id: "lark", title: "Lark", scheme: "lark", icon: "paperplane.fill"),
+        QuickReturnApp(id: "notes", title: "备忘录", scheme: "mobilenotes", icon: "note.text"),
+    ]
 }
 
 final class AudioSampleBuffer: @unchecked Sendable {
@@ -207,14 +230,30 @@ final class VoiceController: ObservableObject {
     enum Status: Equatable {
         case idle
         case loadingModel
+        case starting
         case recording
         case transcribing
         case error(String)
     }
 
+    private enum PendingStartAction {
+        case none
+        case stop
+        case cancel
+    }
+
+    private enum HapticKind {
+        case start
+        case success
+        case cancel
+        case error
+    }
+
     @Published var status: Status = .idle
     @Published var audioLevel: Float = 0.0
+    @Published var waveformBars: [Float] = Array(repeating: 0.08, count: 24)
     @Published var recordingSeconds: Double = 0.0
+    @Published var silenceProgress: Double = 0.0
     @Published var latestText: String = ""
     @Published var history: [TranscriptEntry] = []
     @Published var toastMessage: String?
@@ -225,11 +264,28 @@ final class VoiceController: ObservableObject {
     @Published var autoStopOnSilence: Bool = false {
         didSet { UserDefaults.standard.set(autoStopOnSilence, forKey: "lv_auto_vad") }
     }
-    @Published var silenceTimeoutSec: Double = 1.6 {
+    @Published var silenceTimeoutSec: Double = 1.5 {
         didSet { UserDefaults.standard.set(silenceTimeoutSec, forKey: "lv_silence_timeout") }
     }
     @Published var preferBuiltInMic: Bool = false {
         didSet { UserDefaults.standard.set(preferBuiltInMic, forKey: "lv_prefer_builtin_mic") }
+    }
+    @Published var holdToTalkMode: Bool = false {
+        didSet { UserDefaults.standard.set(holdToTalkMode, forKey: "lv_hold_to_talk") }
+    }
+    @Published var appendMode: Bool = false {
+        didSet { UserDefaults.standard.set(appendMode, forKey: "lv_append_mode") }
+    }
+    @Published var removeFillers: Bool = true {
+        didSet { UserDefaults.standard.set(removeFillers, forKey: "lv_remove_fillers") }
+    }
+    @Published var backgroundNotificationsEnabled: Bool = false {
+        didSet {
+            UserDefaults.standard.set(backgroundNotificationsEnabled, forKey: "lv_bg_notify")
+            if backgroundNotificationsEnabled {
+                requestNotificationPermissionIfNeeded()
+            }
+        }
     }
 
     let modelManager = ModelManager()
@@ -238,27 +294,49 @@ final class VoiceController: ObservableObject {
     private let runner = OfflineRecognizerRunner()
     private let sampleBuffer = AudioSampleBuffer()
     private var audioEngine: AVAudioEngine?
+    private var pendingModelLoadTask: Task<Void, Error>?
+    private var pendingStartAction: PendingStartAction = .none
     private var recordingStartDate: Date?
     private var meterTimer: Timer?
     private var lastSpeechDate: Date?
     private var hasHeardSpeech = false
+    private var noiseFloorRMS: Float = 0.004
+    private var noiseSampleCount: Int = 0
+    private var allowTimerAutoStop: Bool = true
+    private var memoryWarningObserver: NSObjectProtocol?
     private let historyKey = "local_voice_history_v1"
 
     private init() {
-        if UserDefaults.standard.object(forKey: "lv_auto_copy") != nil {
-            autoCopyToClipboard = UserDefaults.standard.bool(forKey: "lv_auto_copy")
-        }
-        if UserDefaults.standard.object(forKey: "lv_auto_vad") != nil {
-            autoStopOnSilence = UserDefaults.standard.bool(forKey: "lv_auto_vad")
-        }
-        if UserDefaults.standard.object(forKey: "lv_prefer_builtin_mic") != nil {
-            preferBuiltInMic = UserDefaults.standard.bool(forKey: "lv_prefer_builtin_mic")
-        }
-        let savedTimeout = UserDefaults.standard.double(forKey: "lv_silence_timeout")
-        if savedTimeout >= 0.8 && savedTimeout <= 5.0 {
+        let ud = UserDefaults.standard
+        if ud.object(forKey: "lv_auto_copy") != nil { autoCopyToClipboard = ud.bool(forKey: "lv_auto_copy") }
+        if ud.object(forKey: "lv_auto_vad") != nil { autoStopOnSilence = ud.bool(forKey: "lv_auto_vad") }
+        if ud.object(forKey: "lv_prefer_builtin_mic") != nil { preferBuiltInMic = ud.bool(forKey: "lv_prefer_builtin_mic") }
+        if ud.object(forKey: "lv_hold_to_talk") != nil { holdToTalkMode = ud.bool(forKey: "lv_hold_to_talk") }
+        if ud.object(forKey: "lv_append_mode") != nil { appendMode = ud.bool(forKey: "lv_append_mode") }
+        if ud.object(forKey: "lv_remove_fillers") != nil { removeFillers = ud.bool(forKey: "lv_remove_fillers") }
+        if ud.object(forKey: "lv_bg_notify") != nil { backgroundNotificationsEnabled = ud.bool(forKey: "lv_bg_notify") }
+        let savedTimeout = ud.double(forKey: "lv_silence_timeout")
+        if savedTimeout >= 0.8 && savedTimeout <= 4.0 {
             silenceTimeoutSec = savedTimeout
         }
         loadHistory()
+        setupMemoryWarningHandler()
+    }
+
+    private func setupMemoryWarningHandler() {
+        memoryWarningObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if case .idle = self.status {
+                    AppLogger.shared.warn("Memory warning received while idle; unloading model from RAM")
+                    self.runner.unload()
+                }
+            }
+        }
     }
 
     private func currentLoadSpec() -> RecognizerLoadSpec {
@@ -271,9 +349,25 @@ final class VoiceController: ObservableObject {
         )
     }
 
+    var installedQuickReturnApps: [QuickReturnApp] {
+        QuickReturnApp.candidates.filter { app in
+            guard let url = app.url else { return false }
+            return UIApplication.shared.canOpenURL(url)
+        }
+    }
+
+    func openQuickReturnApp(_ app: QuickReturnApp, copyLatestFirst: Bool = true) {
+        if copyLatestFirst && !latestText.isEmpty {
+            UIPasteboard.general.string = latestText
+        }
+        guard let url = app.url else { return }
+        UIApplication.shared.open(url)
+    }
+
     func selectModel(_ model: ASRModelOption) async {
         guard modelManager.selectedModel != model else { return }
         if case .recording = status { return }
+        if case .starting = status { return }
         if case .transcribing = status { return }
         runner.unload()
         modelManager.selectedModel = model
@@ -300,33 +394,123 @@ final class VoiceController: ObservableObject {
     func toggleRecording() async {
         if case .recording = status {
             await stopAndTranscribe()
+        } else if case .starting = status {
+            pendingStartAction = .stop
         } else {
-            await startRecording()
+            await startRecording(allowAutoStop: true)
         }
     }
 
-    func startRecording() async {
-        if case .recording = status { return }
-        if case .transcribing = status { return }
+    /// Background two-press Action Button flow (never leaves WeChat / Feishu / Notes).
+    func toggleBackgroundRecording() async -> BackgroundIntentOutcome {
+        if case .recording = status {
+            let text = await stopAndTranscribe(isBackgroundFlow: true)
+            if text.isEmpty {
+                return BackgroundIntentOutcome(text: "", dialog: "未识别到有效语音")
+            }
+            return BackgroundIntentOutcome(text: text, dialog: "已复制：\(Self.preview(text))")
+        }
+        if case .transcribing = status {
+            return BackgroundIntentOutcome(text: "", dialog: "正在离线识别上一条语音…")
+        }
+        let started = await startRecording(allowAutoStop: false)
+        if started {
+            return BackgroundIntentOutcome(text: "", dialog: "正在录音，说完再按一次操作按钮结束")
+        }
+        if case .error(let msg) = status {
+            return BackgroundIntentOutcome(text: "", dialog: msg)
+        }
+        return BackgroundIntentOutcome(text: "", dialog: "无法启动后台录音")
+    }
+
+    /// Background single-press hands-free dictation (never leaves WeChat / Feishu / Notes).
+    /// Press once -> speak -> pause briefly -> auto-stops, transcribes, copies, returns text.
+    func recordOneShotInBackground(maxDurationSec: Double = 24.0) async -> BackgroundIntentOutcome {
+        // If already recording, treat second press as immediate stop & transcribe
+        if case .recording = status {
+            let text = await stopAndTranscribe(isBackgroundFlow: true)
+            if text.isEmpty {
+                return BackgroundIntentOutcome(text: "", dialog: "未识别到有效语音")
+            }
+            return BackgroundIntentOutcome(text: text, dialog: "已复制：\(Self.preview(text))")
+        }
+
+        let started = await startRecording(allowAutoStop: false)
+        guard started else {
+            if case .error(let msg) = status {
+                return BackgroundIntentOutcome(text: "", dialog: msg)
+            }
+            return BackgroundIntentOutcome(text: "", dialog: "无法启动后台录音")
+        }
+
+        let startWall = Date()
+        let noSpeechLimit = 6.5
+        let pauseThreshold = max(0.9, min(3.0, silenceTimeoutSec))
+
+        while case .recording = status {
+            try? await Task.sleep(nanoseconds: 100_000_000)
+            guard case .recording = status else { break }
+            let elapsed = Date().timeIntervalSince(startWall)
+            if !hasHeardSpeech && elapsed >= noSpeechLimit {
+                cancelRecording()
+                return BackgroundIntentOutcome(text: "", dialog: "未检测到说话，已取消")
+            }
+            if hasHeardSpeech,
+               let lastSpeech = lastSpeechDate,
+               Date().timeIntervalSince(lastSpeech) >= pauseThreshold {
+                AppLogger.shared.info("One-shot background silence pause reached (\(String(format: "%.1f", pauseThreshold))s)")
+                break
+            }
+            if elapsed >= maxDurationSec {
+                AppLogger.shared.info("One-shot background max duration reached (\(Int(maxDurationSec))s)")
+                break
+            }
+        }
+
+        guard case .recording = status else {
+            return BackgroundIntentOutcome(text: latestText, dialog: latestText.isEmpty ? "录音已结束" : "已复制：\(Self.preview(latestText))")
+        }
+
+        let text = await stopAndTranscribe(isBackgroundFlow: true)
+        if text.isEmpty {
+            return BackgroundIntentOutcome(text: "", dialog: "未识别到有效语音")
+        }
+        return BackgroundIntentOutcome(text: text, dialog: "已复制：\(Self.preview(text))")
+    }
+
+    @discardableResult
+    func startRecording(allowAutoStop: Bool = true) async -> Bool {
+        if case .recording = status { return true }
+        if case .starting = status { return true }
+        if case .transcribing = status { return false }
 
         guard modelManager.isModelInstalled else {
             status = .error("请先下载 \(modelManager.selectedModel.displayName)（\(modelManager.selectedModel.approxSizeLabel)）")
-            return
+            triggerHaptic(.error)
+            return false
         }
+
+        pendingStartAction = .none
+        status = .starting
 
         let granted = await requestMicPermission()
         guard granted else {
             status = .error("未获得麦克风权限，请在系统设置中开启")
             AppLogger.shared.error("Microphone permission denied")
-            return
+            triggerHaptic(.error)
+            return false
         }
 
-        status = .loadingModel
-        do {
-            try await runner.load(spec: currentLoadSpec())
-        } catch {
-            status = .error("模型加载失败：\(error.localizedDescription)")
-            return
+        if pendingStartAction == .cancel {
+            pendingStartAction = .none
+            status = .idle
+            return false
+        }
+
+        // Zero-latency fast-start: load model in parallel while microphone captures speech immediately
+        let loadSpec = currentLoadSpec()
+        pendingModelLoadTask = Task {
+            try await self.runner.load(spec: loadSpec)
         }
 
         do {
@@ -334,7 +518,6 @@ final class VoiceController: ObservableObject {
             let options: AVAudioSession.CategoryOptions = preferBuiltInMic
                 ? [.defaultToSpeaker]
                 : [.defaultToSpeaker, .allowBluetooth]
-            // Use .default mode (NOT .measurement) so iOS AGC and vocal mic processing stay active
             try session.setCategory(.playAndRecord, mode: .default, options: options)
             try session.setActive(true, options: .notifyOthersOnDeactivation)
 
@@ -358,6 +541,11 @@ final class VoiceController: ObservableObject {
             sampleBuffer.reset()
             hasHeardSpeech = false
             lastSpeechDate = nil
+            noiseFloorRMS = 0.004
+            noiseSampleCount = 0
+            silenceProgress = 0
+            waveformBars = Array(repeating: 0.08, count: 24)
+            allowTimerAutoStop = allowAutoStop
 
             let bufferRef = self.sampleBuffer
             inputNode.installTap(onBus: 0, bufferSize: 2048, format: inputFormat) { [weak self] pcmBuffer, _ in
@@ -389,9 +577,19 @@ final class VoiceController: ObservableObject {
                 for s in arr { sumSq += s * s }
                 let rms = sqrt(sumSq / Float(max(1, count)))
                 Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    self.audioLevel = min(1.0, rms * 12.0)
-                    if rms > 0.015 {
+                    guard let self, case .recording = self.status else { return }
+                    let level = min(1.0, rms * 13.0)
+                    self.audioLevel = level
+                    self.waveformBars.removeFirst()
+                    self.waveformBars.append(max(0.08, level))
+
+                    // Adaptive noise floor calibration over initial ~0.3s before speech
+                    if !self.hasHeardSpeech && self.noiseSampleCount < 4 {
+                        self.noiseSampleCount += 1
+                        self.noiseFloorRMS = min(self.noiseFloorRMS, rms)
+                    }
+                    let threshold = max(Float(0.011), min(Float(0.032), self.noiseFloorRMS * 2.6))
+                    if rms > threshold {
                         self.hasHeardSpeech = true
                         self.lastSpeechDate = Date()
                     }
@@ -405,9 +603,18 @@ final class VoiceController: ObservableObject {
             self.recordingSeconds = 0
             self.status = .recording
 
-            let impact = UIImpactFeedbackGenerator(style: .medium)
-            impact.impactOccurred()
+            triggerHaptic(.start)
             AppLogger.shared.info("Recording started [\(modelManager.selectedModel.displayName)] mic=\(routeName) (\(Int(inputFormat.sampleRate))Hz -> 16000Hz)")
+
+            if pendingStartAction == .cancel {
+                pendingStartAction = .none
+                cancelRecording()
+                return false
+            } else if pendingStartAction == .stop {
+                pendingStartAction = .none
+                Task { await self.stopAndTranscribe() }
+                return true
+            }
 
             meterTimer?.invalidate()
             meterTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
@@ -416,39 +623,90 @@ final class VoiceController: ObservableObject {
                     if let start = self.recordingStartDate {
                         self.recordingSeconds = Date().timeIntervalSince(start)
                     }
-                    if self.autoStopOnSilence,
-                       self.hasHeardSpeech,
-                       let lastSpeech = self.lastSpeechDate,
-                       Date().timeIntervalSince(lastSpeech) >= self.silenceTimeoutSec {
-                        AppLogger.shared.info("Silence detected (\(String(format: "%.1f", self.silenceTimeoutSec))s), auto-stopping")
-                        await self.stopAndTranscribe()
+                    if self.allowTimerAutoStop && self.autoStopOnSilence && self.hasHeardSpeech,
+                       let lastSpeech = self.lastSpeechDate {
+                        let quietFor = Date().timeIntervalSince(lastSpeech)
+                        self.silenceProgress = min(1.0, max(0.0, quietFor / max(0.5, self.silenceTimeoutSec)))
+                        if quietFor >= self.silenceTimeoutSec {
+                            AppLogger.shared.info("Silence detected (\(String(format: "%.1f", self.silenceTimeoutSec))s), auto-stopping")
+                            await self.stopAndTranscribe()
+                        }
+                    } else {
+                        self.silenceProgress = 0
                     }
                 }
             }
+            return true
         } catch {
             AppLogger.shared.error("Failed to start recording: \(error.localizedDescription)")
             status = .error("启动录音失败：\(error.localizedDescription)")
+            triggerHaptic(.error)
+            return false
         }
     }
 
-    func stopAndTranscribe() async {
+    func cancelRecording() {
+        if case .starting = status {
+            pendingStartAction = .cancel
+            return
+        }
         guard case .recording = status else { return }
+        meterTimer?.invalidate()
+        meterTimer = nil
+        audioEngine?.inputNode.removeTap(onBus: 0)
+        audioEngine?.stop()
+        audioEngine = nil
+        _ = sampleBuffer.drain()
+        audioLevel = 0
+        silenceProgress = 0
+        waveformBars = Array(repeating: 0.08, count: 24)
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        status = .idle
+        triggerHaptic(.cancel)
+        showToast("已取消录音")
+        AppLogger.shared.info("Recording cancelled by user")
+    }
+
+    @discardableResult
+    func stopAndTranscribe(isBackgroundFlow: Bool = false) async -> String {
+        if case .starting = status {
+            pendingStartAction = .stop
+            return ""
+        }
+        guard case .recording = status else { return "" }
+
+        // Request extra background execution time so offline LLM-ASR decode is never suspended mid-flight
+        var bgTaskID: UIBackgroundTaskIdentifier = .invalid
+        bgTaskID = UIApplication.shared.beginBackgroundTask(withName: "LocalVoiceTranscribe") {
+            if bgTaskID != .invalid {
+                UIApplication.shared.endBackgroundTask(bgTaskID)
+                bgTaskID = .invalid
+            }
+        }
+        defer {
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            if bgTaskID != .invalid {
+                UIApplication.shared.endBackgroundTask(bgTaskID)
+            }
+        }
+
         meterTimer?.invalidate()
         meterTimer = nil
 
         audioEngine?.inputNode.removeTap(onBus: 0)
         audioEngine?.stop()
         audioEngine = nil
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
 
         let rawSamples = sampleBuffer.drain()
         audioLevel = 0
+        silenceProgress = 0
+        waveformBars = Array(repeating: 0.08, count: 24)
         let duration = Double(rawSamples.count) / 16000.0
         guard duration >= 0.25 else {
             AppLogger.shared.warn("Ignored short recording (\(String(format: "%.2f", duration))s)")
             status = .idle
             showToast("录音时间太短")
-            return
+            return ""
         }
 
         let processed = Self.preprocessAudio(rawSamples)
@@ -456,7 +714,7 @@ final class VoiceController: ObservableObject {
             AppLogger.shared.warn(String(format: "Ignored silent recording (%.2fs, peak=%.5f)", duration, processed.rawPeak))
             status = .idle
             showToast("未检测到声音")
-            return
+            return ""
         }
 
         let chunks = Self.splitIntoChunks(processed.samples, sampleRate: 16000, maxChunkSec: 22.0, minChunkSec: 14.0)
@@ -465,12 +723,20 @@ final class VoiceController: ObservableObject {
 
         status = .transcribing
         do {
+            // Ensure parallel model load has finished before decoding
+            if let loadTask = pendingModelLoadTask {
+                try await loadTask.value
+                pendingModelLoadTask = nil
+            } else {
+                try await runner.load(spec: currentLoadSpec())
+            }
+
             let (rawText, ms) = try await runner.decode(
                 chunks: chunks,
                 sampleRate: 16000,
                 hotwordsCSV: hotwordsCSV
             )
-            let finalText = hotwordStore.apply(to: rawText)
+            let finalText = hotwordStore.apply(to: rawText, removeFillers: removeFillers)
             let durStr = String(format: "%.2f", duration)
             let p1 = String(format: "%.3f", Double(processed.rawPeak))
             let p2 = String(format: "%.3f", Double(processed.finalPeak))
@@ -479,7 +745,15 @@ final class VoiceController: ObservableObject {
             )
 
             if !finalText.isEmpty {
-                latestText = finalText
+                let outputText: String
+                if appendMode && !latestText.isEmpty && !isBackgroundFlow {
+                    let sep = latestText.hasSuffix("\n") ? "" : " "
+                    outputText = latestText + sep + finalText
+                } else {
+                    outputText = finalText
+                }
+                latestText = outputText
+
                 let entry = TranscriptEntry(
                     text: finalText,
                     rawText: rawText,
@@ -493,23 +767,84 @@ final class VoiceController: ObservableObject {
                 }
                 saveHistory()
 
-                if autoCopyToClipboard {
-                    UIPasteboard.general.string = finalText
+                if autoCopyToClipboard || isBackgroundFlow {
+                    UIPasteboard.general.string = outputText
                     showToast("已复制到剪贴板（\(ms) ms）")
                 } else {
                     showToast("识别完成（\(ms) ms）")
                 }
 
-                let notify = UINotificationFeedbackGenerator()
-                notify.notificationOccurred(.success)
+                if isBackgroundFlow && backgroundNotificationsEnabled {
+                    postLocalCompletionNotification(text: finalText, ms: ms)
+                }
+
+                triggerHaptic(.success)
+                status = .idle
+                return outputText
             } else {
                 showToast("未识别到有效语音")
+                status = .idle
+                return ""
             }
-            status = .idle
         } catch {
             AppLogger.shared.error("Transcription failed: \(error.localizedDescription)")
             status = .error("识别失败：\(error.localizedDescription)")
+            triggerHaptic(.error)
+            return ""
         }
+    }
+
+    private func triggerHaptic(_ kind: HapticKind) {
+        let isActive = UIApplication.shared.applicationState == .active
+        switch kind {
+        case .start:
+            if isActive {
+                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+            } else {
+                AudioServicesPlaySystemSound(1519) // Taptic peek (works in background)
+            }
+        case .success:
+            if isActive {
+                UINotificationFeedbackGenerator().notificationOccurred(.success)
+            } else {
+                AudioServicesPlaySystemSound(1520) // Taptic pop (works in background)
+            }
+        case .cancel:
+            if isActive {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            } else {
+                AudioServicesPlaySystemSound(1519)
+            }
+        case .error:
+            if isActive {
+                UINotificationFeedbackGenerator().notificationOccurred(.error)
+            } else {
+                AudioServicesPlaySystemSound(1521)
+            }
+        }
+    }
+
+    private func requestNotificationPermissionIfNeeded() {
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert]) { granted, _ in
+            AppLogger.log("INFO", "Local notification permission: \(granted)")
+        }
+    }
+
+    private func postLocalCompletionNotification(text: String, ms: Int) {
+        let content = UNMutableNotificationContent()
+        content.title = "LocalVoice 已复制（\(ms) ms）"
+        content.body = Self.preview(text, limit: 80)
+        let req = UNNotificationRequest(
+            identifier: "lv-result-\(UUID().uuidString)",
+            content: content,
+            trigger: nil
+        )
+        UNUserNotificationCenter.current().add(req)
+    }
+
+    private static func preview(_ text: String, limit: Int = 36) -> String {
+        if text.count <= limit { return text }
+        return String(text.prefix(limit)) + "…"
     }
 
     /// Remove DC offset and gently normalize soft speech so office whisper voice stays crisp.
@@ -528,7 +863,6 @@ final class VoiceController: ObservableObject {
             if a > peak { peak = a }
         }
 
-        // Normalize only when real speech is present and peak is modest (cap gain at 6x to avoid boosting noise floor)
         if peak > 0.01 && peak < 0.75 {
             let gain = min(Float(6.0), Float(0.80) / peak)
             var newPeak: Float = 0
@@ -556,7 +890,7 @@ final class VoiceController: ObservableObject {
             return [samples]
         }
 
-        let win = max(1, sampleRate / 10) // 100ms window
+        let win = max(1, sampleRate / 10)
         var chunks: [[Float]] = []
         var start = 0
         while start < samples.count {
@@ -591,9 +925,12 @@ final class VoiceController: ObservableObject {
     func copyText(_ text: String) {
         guard !text.isEmpty else { return }
         UIPasteboard.general.string = text
-        let impact = UIImpactFeedbackGenerator(style: .light)
-        impact.impactOccurred()
+        triggerHaptic(.cancel)
         showToast("已复制到剪贴板")
+    }
+
+    func clearLatestText() {
+        latestText = ""
     }
 
     func clearHistory() {
@@ -621,27 +958,19 @@ final class VoiceController: ObservableObject {
     }
 
     private func requestMicPermission() async -> Bool {
-        if #available(iOS 17.0, *) {
-            switch AVAudioApplication.shared.recordPermission {
-            case .granted:
-                return true
-            case .denied:
-                return false
-            case .undetermined:
-                return await withCheckedContinuation { cont in
-                    AVAudioApplication.requestRecordPermission { granted in
-                        cont.resume(returning: granted)
-                    }
-                }
-            @unknown default:
-                return false
-            }
-        } else {
+        switch AVAudioApplication.shared.recordPermission {
+        case .granted:
+            return true
+        case .denied:
+            return false
+        case .undetermined:
             return await withCheckedContinuation { cont in
-                AVAudioSession.sharedInstance().requestRecordPermission { granted in
+                AVAudioApplication.requestRecordPermission { granted in
                     cont.resume(returning: granted)
                 }
             }
+        @unknown default:
+            return false
         }
     }
 

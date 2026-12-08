@@ -10,11 +10,49 @@ struct LogsView: View {
         NavigationStack {
             List {
                 Section {
+                    Toggle("自动复制到剪贴板", isOn: $controller.autoCopyToClipboard)
+                    Toggle("自动清理口头禅（嗯/呃/那个）", isOn: $controller.removeFillers)
                     Toggle("强制使用 iPhone 内置麦", isOn: $controller.preferBuiltInMic)
+                    Toggle("后台完成时发送通知横幅", isOn: $controller.backgroundNotificationsEnabled)
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text("静音自动停止等待时长")
+                            Spacer()
+                            Text(String(format: "%.1f 秒", controller.silenceTimeoutSec))
+                                .foregroundStyle(.secondary)
+                                .monospacedDigit()
+                        }
+                        Slider(value: $controller.silenceTimeoutSec, in: 0.8...3.5, step: 0.1)
+                    }
                 } header: {
-                    Text("录音设置")
+                    Text("录音与交互设置")
                 } footer: {
-                    Text("戴头戴式蓝牙耳机（如 Sony XM5）听歌时建议开启：避免录音把蓝牙耳机切到低音质通话模式，同时拾音更清晰。")
+                    Text("戴头戴式蓝牙耳机（如 Sony XM5）听歌时建议开启「强制使用 iPhone 内置麦」，防止录音触发蓝牙通话模式降质。")
+                }
+
+                Section {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("方式 A（推荐 · 零跳转单键）：")
+                            .font(.caption.weight(.semibold))
+                        Text("在「设置 → 操作按钮 → 快捷指令」中选择 LocalVoice 的「一键静默听写（说完自动停）」。留在微信/飞书按一下按钮直接说话，停顿片刻即自动复制，直接粘贴。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Text("方式 B（零跳转双键 · 适合长口述）：")
+                            .font(.caption.weight(.semibold))
+                            .padding(.top, 4)
+                        Text("选择「静默录音（不跳转App·再按停止）」。按一下开始、边想边说，说完再按一下立即转写并复制。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Text("小技巧（100% 稳写剪贴板）：")
+                            .font(.caption.weight(.semibold))
+                            .padding(.top, 4)
+                        Text("如果遇到 iOS 后台剪贴板未更新，可在「快捷指令」里建一个 2 步指令：① 运行 LocalVoice 静默听写 → ② 拷贝结果至剪贴板，然后把该快捷指令绑到操作按钮。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.vertical, 2)
+                } header: {
+                    Text("不跳转 App 的操作按钮用法")
                 }
 
                 Section("本地离线模型管理") {

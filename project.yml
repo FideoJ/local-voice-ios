@@ -2,7 +2,7 @@ name: LocalVoice
 options:
   bundleIdPrefix: io.github.fideoj
   deploymentTarget:
-    iOS: "17.0"
+    iOS: "18.0"
   xcodeVersion: "16.0"
   generateEmptyDirectories: true
 
@@ -15,7 +15,7 @@ targets:
   LocalVoice:
     type: application
     platform: iOS
-    deploymentTarget: "17.0"
+    deploymentTarget: "18.0"
     sources:
       - path: Sources/LocalVoice
     dependencies:
@@ -25,8 +25,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: io.github.fideoj.localvoice
         PRODUCT_NAME: LocalVoice
-        MARKETING_VERSION: "0.2.0"
-        CURRENT_PROJECT_VERSION: "2"
+        MARKETING_VERSION: "0.3.0"
+        CURRENT_PROJECT_VERSION: "3"
         SWIFT_VERSION: "5.9"
         SWIFT_STRICT_CONCURRENCY: minimal
         TARGETED_DEVICE_FAMILY: "1"
@@ -48,6 +48,13 @@ targets:
         UIApplicationSupportsIndirectInputEvents: true
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
+        UIBackgroundModes:
+          - audio
+        LSApplicationQueriesSchemes:
+          - weixin
+          - lark
+          - feishu
+          - mobilenotes
         NSMicrophoneUsageDescription: "LocalVoice 需要麦克风权限用于本地离线语音转文字，所有音频仅在设备端处理，不会上传。"
         CFBundleURLTypes:
           - CFBundleURLName: io.github.fideoj.localvoice

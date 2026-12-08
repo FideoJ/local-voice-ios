@@ -8,17 +8,20 @@ struct ContentView: View {
 
     @State private var showHotwords = false
     @State private var showLogs = false
+    @State private var isPressingHoldButton = false
+    @State private var isCancellingHold = false
+    @FocusState private var isEditorFocused: Bool
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 14) {
+            VStack(spacing: 12) {
                 modelBanner
                 resultCard
                 recordControls
                 historySection
             }
             .padding(.horizontal, 16)
-            .padding(.top, 8)
+            .padding(.top, 6)
             .navigationTitle("LocalVoice")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -31,10 +34,17 @@ struct ContentView: View {
                     .accessibilityLabel("设置与日志")
                 }
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        showHotwords = true
-                    } label: {
-                        Label("热词", systemImage: "text.badge.checkmark")
+                    HStack(spacing: 12) {
+                        if isEditorFocused {
+                            Button("完成") {
+                                isEditorFocused = false
+                            }
+                        }
+                        Button {
+                            showHotwords = true
+                        } label: {
+                            Label("热词", systemImage: "text.badge.checkmark")
+                        }
                     }
                 }
             }
@@ -108,13 +118,13 @@ struct ContentView: View {
 
     @ViewBuilder
     private var modelBanner: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 8) {
             modelPickerRow
 
             switch modelManager.state {
             case .ready:
                 if modelManager.selectedModel.supportsNativeHotwords {
-                    Text("已开启原生 LLM 热词提示（\(hotwordStore.promptHotwords.count) 个术语 · 100% 离线）")
+                    Text("支持不跳转后台录音 · 原生热词 \(hotwordStore.promptHotwords.count) 个 · 100% 离线")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 } else {
@@ -177,37 +187,86 @@ struct ContentView: View {
                 }
             }
         }
-        .padding(12)
+        .padding(10)
         .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
     }
 
     private var resultCard: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text("最新识别结果")
+            HStack(spacing: 8) {
+                Text("最新识别结果（可直接编辑）")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
                 Spacer()
+                Button {
+                    controller.appendMode.toggle()
+                } label: {
+                    Label(controller.appendMode ? "追加中" : "追加", systemImage: controller.appendMode ? "plus.circle.fill" : "plus.circle")
+                        .font(.caption2)
+                }
+                .buttonStyle(.bordered)
+                .tint(controller.appendMode ? .accentColor : .secondary)
+                .controlSize(.mini)
+
                 if !controller.latestText.isEmpty {
+                    Button {
+                        controller.clearLatestText()
+                    } label: {
+                        Image(systemName: "xmark.circle")
+                            .font(.caption)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    .accessibilityLabel("清空文本")
+
                     Button {
                         controller.copyText(controller.latestText)
                     } label: {
                         Label("复制", systemImage: "doc.on.doc")
                             .font(.caption)
                     }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.borderedProminent)
                     .controlSize(.mini)
                 }
             }
 
-            ScrollView {
-                Text(controller.latestText.isEmpty ? "点击下方按钮（或按 iPhone 侧边操作按钮）开始离线语音输入…" : controller.latestText)
+            ZStack(alignment: .topLeading) {
+                TextEditor(text: $controller.latestText)
                     .font(.body)
-                    .foregroundStyle(controller.latestText.isEmpty ? .tertiary : .primary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .textSelection(.enabled)
+                    .focused($isEditorFocused)
+                    .scrollContentBackground(.hidden)
+                    .frame(minHeight: 74, maxHeight: 126)
+                if controller.latestText.isEmpty {
+                    Text("按住/点按下方按钮说话，或绑定 iPhone 侧边操作按钮实现「不跳转静默听写」…")
+                        .font(.subheadline)
+                        .foregroundStyle(.tertiary)
+                        .padding(.top, 8)
+                        .padding(.leading, 5)
+                        .allowsHitTesting(false)
+                }
             }
-            .frame(minHeight: 78, maxHeight: 140)
+
+            // Quick return pills: copy & jump straight back to WeChat / Feishu / Notes
+            let quickApps = controller.installedQuickReturnApps
+            if !controller.latestText.isEmpty && !quickApps.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        Text("复制并跳回:")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        ForEach(quickApps) { app in
+                            Button {
+                                controller.openQuickReturnApp(app, copyLatestFirst: true)
+                            } label: {
+                                Label(app.title, systemImage: app.icon)
+                                    .font(.caption2.weight(.medium))
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                        }
+                    }
+                }
+            }
 
             if case .error(let msg) = controller.status {
                 Text(msg)
@@ -220,51 +279,152 @@ struct ContentView: View {
     }
 
     private var recordControls: some View {
-        VStack(spacing: 10) {
-            HStack(spacing: 16) {
-                Toggle("自动复制", isOn: $controller.autoCopyToClipboard)
-                    .font(.caption)
-                Toggle("静音自动停", isOn: $controller.autoStopOnSilence)
-                    .font(.caption)
-            }
-            .padding(.horizontal, 4)
-
-            Button {
-                Task {
-                    await controller.toggleRecording()
+        VStack(spacing: 8) {
+            HStack(spacing: 12) {
+                Picker("录音方式", selection: $controller.holdToTalkMode) {
+                    Text("点按开关").tag(false)
+                    Text("按住说话").tag(true)
                 }
-            } label: {
-                ZStack {
-                    if case .recording = controller.status {
-                        Circle()
-                            .fill(Color.red.opacity(0.22))
-                            .frame(width: 96 + CGFloat(controller.audioLevel) * 28,
-                                   height: 96 + CGFloat(controller.audioLevel) * 28)
-                            .animation(.easeOut(duration: 0.08), value: controller.audioLevel)
-                    }
+                .pickerStyle(.segmented)
+                .frame(maxWidth: 168)
+                .disabled(isRecording || isBusy)
 
-                    Circle()
-                        .fill(buttonColor)
-                        .frame(width: 82, height: 82)
-                        .shadow(color: buttonColor.opacity(0.35), radius: 8, y: 4)
+                Spacer()
 
-                    if case .loadingModel = controller.status {
-                        ProgressView().tint(.white)
-                    } else if case .transcribing = controller.status {
-                        ProgressView().tint(.white)
-                    } else {
-                        Image(systemName: isRecording ? "stop.fill" : "mic.fill")
-                            .font(.system(size: 30, weight: .semibold))
-                            .foregroundStyle(.white)
+                Toggle("静音停", isOn: $controller.autoStopOnSilence)
+                    .labelsHidden()
+                    .scaleEffect(0.82)
+                Text("静音停")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            // Live 24-bar audio waveform when recording
+            if isRecording {
+                HStack(spacing: 3) {
+                    ForEach(Array(controller.waveformBars.enumerated()), id: \.offset) { _, bar in
+                        Capsule()
+                            .fill(isCancellingHold ? Color.gray : Color.red.opacity(0.85))
+                            .frame(width: 4, height: max(5, CGFloat(bar) * 30))
                     }
                 }
-                .frame(height: 118)
+                .frame(height: 30)
+                .animation(.easeOut(duration: 0.08), value: controller.waveformBars)
             }
-            .disabled(!modelManager.isModelInstalled || isBusy)
+
+            HStack(spacing: 24) {
+                if isRecording && !controller.holdToTalkMode {
+                    Button(role: .destructive) {
+                        controller.cancelRecording()
+                    } label: {
+                        VStack(spacing: 4) {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 18, weight: .semibold))
+                                .frame(width: 46, height: 46)
+                                .background(Color(.tertiarySystemFill), in: Circle())
+                            Text("取消")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+
+                if controller.holdToTalkMode {
+                    holdToTalkButton
+                } else {
+                    tapToggleButton
+                }
+            }
+            .frame(height: 108)
+
+            if isRecording && controller.autoStopOnSilence && controller.silenceProgress > 0.05 {
+                ProgressView(value: controller.silenceProgress)
+                    .tint(.orange)
+                    .frame(maxWidth: 180)
+            }
 
             Text(statusSubtitle)
                 .font(.footnote.monospacedDigit())
-                .foregroundStyle(.secondary)
+                .foregroundStyle(isCancellingHold ? .red : .secondary)
+        }
+    }
+
+    private var tapToggleButton: some View {
+        Button {
+            isEditorFocused = false
+            Task {
+                await controller.toggleRecording()
+            }
+        } label: {
+            micButtonVisual
+        }
+        .disabled(!modelManager.isModelInstalled || isBusy)
+    }
+
+    private var holdToTalkButton: some View {
+        micButtonVisual
+            .opacity((!modelManager.isModelInstalled || isBusy) ? 0.45 : 1.0)
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { value in
+                        guard modelManager.isModelInstalled && !isBusy else { return }
+                        if !isPressingHoldButton {
+                            isEditorFocused = false
+                            isPressingHoldButton = true
+                            isCancellingHold = false
+                            Task { await controller.startRecording(allowAutoStop: false) }
+                        }
+                        let nowCancel = value.translation.height < -65
+                        if nowCancel != isCancellingHold {
+                            isCancellingHold = nowCancel
+                        }
+                    }
+                    .onEnded { _ in
+                        guard isPressingHoldButton else { return }
+                        let shouldCancel = isCancellingHold
+                        isPressingHoldButton = false
+                        isCancellingHold = false
+                        Task {
+                            if shouldCancel {
+                                controller.cancelRecording()
+                            } else {
+                                await controller.stopAndTranscribe()
+                            }
+                        }
+                    }
+            )
+    }
+
+    private var micButtonVisual: some View {
+        ZStack {
+            if isRecording {
+                Circle()
+                    .fill((isCancellingHold ? Color.gray : Color.red).opacity(0.20))
+                    .frame(
+                        width: 92 + CGFloat(controller.audioLevel) * 26,
+                        height: 92 + CGFloat(controller.audioLevel) * 26
+                    )
+                    .animation(.easeOut(duration: 0.08), value: controller.audioLevel)
+            }
+
+            Circle()
+                .fill(buttonColor)
+                .frame(width: 78, height: 78)
+                .shadow(color: buttonColor.opacity(0.35), radius: 8, y: 4)
+
+            if case .loadingModel = controller.status {
+                ProgressView().tint(.white)
+            } else if case .transcribing = controller.status {
+                ProgressView().tint(.white)
+            } else if isCancellingHold {
+                Image(systemName: "trash.fill")
+                    .font(.system(size: 26, weight: .semibold))
+                    .foregroundStyle(.white)
+            } else {
+                Image(systemName: isRecording ? "stop.fill" : "mic.fill")
+                    .font(.system(size: 28, weight: .semibold))
+                    .foregroundStyle(.white)
+            }
         }
     }
 
@@ -285,7 +445,7 @@ struct ContentView: View {
 
             if controller.history.isEmpty {
                 Spacer()
-                Text("暂无记录 · 可在「设置 → 操作按钮 → 快捷指令」绑定「开始离线语音输入」")
+                Text("推荐绑定操作按钮为「一键静默听写」或「静默录音（不跳转）」，在微信/飞书里无需切换 App 即可语音输入")
                     .font(.caption)
                     .foregroundStyle(.tertiary)
                     .multilineTextAlignment(.center)
@@ -332,28 +492,36 @@ struct ContentView: View {
 
     private var isBusy: Bool {
         switch controller.status {
-        case .loadingModel, .transcribing: return true
+        case .loadingModel, .starting, .transcribing: return true
         default: return false
         }
     }
 
     private var buttonColor: Color {
         if !modelManager.isModelInstalled { return .gray }
+        if isCancellingHold { return .gray }
         switch controller.status {
         case .recording: return .red
-        case .loadingModel, .transcribing: return .orange
+        case .loadingModel, .starting, .transcribing: return .orange
         default: return .accentColor
         }
     }
 
     private var statusSubtitle: String {
+        if isCancellingHold {
+            return "松开手指取消录音"
+        }
         switch controller.status {
         case .idle:
-            return modelManager.isModelInstalled ? "点击开始录音，说完再点一次完成" : "请先下载上方所选模型"
+            if !modelManager.isModelInstalled { return "请先下载上方所选模型" }
+            return controller.holdToTalkMode ? "按住说话，松手转写，上滑取消" : "点击开始录音，说完再点一次完成"
         case .loadingModel:
-            return "正在加载 \(modelManager.selectedModel.displayName)…"
+            return "正在预热 \(modelManager.selectedModel.displayName)…"
+        case .starting:
+            return "正在启动麦克风…"
         case .recording:
-            return String(format: "录音中 %.1f s · 点击停止并转写", controller.recordingSeconds)
+            let sec = String(format: "%.1f", controller.recordingSeconds)
+            return controller.holdToTalkMode ? "录音中 \(sec) s · 松手转写 · 上滑取消" : "录音中 \(sec) s · 点击停止并转写"
         case .transcribing:
             return "\(modelManager.selectedModel.displayName) 本地推理中…"
         case .error:
