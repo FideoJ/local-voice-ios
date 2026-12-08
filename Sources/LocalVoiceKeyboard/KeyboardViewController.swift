@@ -108,7 +108,7 @@ final class KeyboardViewController: UIInputViewController {
         previewLabel.textColor = .label
         previewLabel.numberOfLines = 2
         previewLabel.text = hasFullAccess
-            ? "点下方蓝键激活一次通道，之后 10 分钟内免跳转直接说"
+            ? "点下方蓝键激活一次通道，之后免跳转直接说"
             : "请在「设置 → 键盘 → LocalVoice 语音」开启允许完全访问（仅用于本机通信，不联网）"
 
         statusCard.addArrangedSubview(statusLabel)
@@ -365,7 +365,7 @@ final class KeyboardViewController: UIInputViewController {
         if !cachedRemoteText.isEmpty {
             previewLabel.text = "最近：\(cachedRemoteText)"
         } else {
-            previewLabel.text = "激活后滑回当前 App，10 分钟内点此键或操作按钮零跳转直接说"
+            previewLabel.text = "点蓝键激活通道后返回，即可在当前输入框零跳转直接说"
         }
     }
 
@@ -394,7 +394,7 @@ final class KeyboardViewController: UIInputViewController {
             setMainButton(title: "正在说话 · 点此结束", image: "stop.fill", bg: .systemRed)
             statusLabel.text = justInserted ? "🔴 已上屏一段 · 继续聆听中…" : "🔴 正在离线录音（免跳转）…"
             statusLabel.textColor = .systemRed
-            previewLabel.text = justInserted ? payload.text : "自然停顿约 1 秒自动分段上屏，说完点红键或操作按钮结束"
+            previewLabel.text = justInserted ? payload.text : "说完点红键（或再按操作按钮）立即识别并直接上屏"
         case "transcribing":
             setMainButton(title: "本地识别中…", image: "waveform", bg: .systemOrange)
             statusLabel.text = "⏳ 本地离线推理中…"
@@ -409,7 +409,7 @@ final class KeyboardViewController: UIInputViewController {
             } else {
                 statusLabel.text = "🟢 离线通道就绪 · 直接点蓝键或按操作按钮说话"
                 statusLabel.textColor = .systemGreen
-                previewLabel.text = payload.text.isEmpty ? "无需跳转 App · 10 分钟无操作自动休眠" : "最近：\(payload.text)"
+                previewLabel.text = payload.text.isEmpty ? "无需跳转 App · 随时点「休眠」关闭省电" : "最近：\(payload.text)"
             }
         default:
             if isBridgeWarm {
@@ -424,7 +424,7 @@ final class KeyboardViewController: UIInputViewController {
             } else if !isBridgeWarm {
                 statusLabel.text = "⚪ 语音通道休眠中 · 点蓝键激活一次后免跳转"
                 statusLabel.textColor = .secondaryLabel
-                previewLabel.text = payload.text.isEmpty ? "激活后 10 分钟内可直接在键盘内开麦上屏" : "最近：\(payload.text)"
+                previewLabel.text = payload.text.isEmpty ? "激活后返回即可持续免跳转直接说话上屏" : "最近：\(payload.text)"
             } else {
                 statusLabel.text = "🟢 离线通道就绪 · 直接说话"
                 statusLabel.textColor = .systemGreen
@@ -520,25 +520,20 @@ final class KeyboardViewController: UIInputViewController {
         textDocumentProxy.insertText("\n")
     }
 
-    /// iOS 18+ safe responder-chain openURL:options:completionHandler: (works under APPLICATION_EXTENSION_API_ONLY=YES).
+    /// ARM64e PAC-safe host app wake via Objective-C objc_msgSend helper (zero IMP unsafeBitCast).
     @discardableResult
     private func openHostURL(_ url: URL) -> Bool {
-        let modernSel = NSSelectorFromString("openURL:options:completionHandler:")
-        let legacySel = NSSelectorFromString("openURL:")
-        var responder: UIResponder? = self
-        while let r = responder {
-            if r.responds(to: modernSel), let imp = r.method(for: modernSel) {
-                typealias OpenFunc = @convention(c) (AnyObject, Selector, NSURL, NSDictionary, AnyObject?) -> Void
-                let fn = unsafeBitCast(imp, to: OpenFunc.self)
-                fn(r, modernSel, url as NSURL, NSDictionary(), nil)
-                return true
+        let dispatched = LVKeyboardOpenURL(self, url) { [weak self] success in
+            if !success {
+                DispatchQueue.main.async {
+                    self?.statusLabel.text = "请手动切到 LocalVoice 点一下「预热键盘通道」"
+                    self?.statusLabel.textColor = .systemOrange
+                }
             }
-            if r.responds(to: legacySel) {
-                _ = r.perform(legacySel, with: url)
-                return true
-            }
-            responder = r.next
         }
-        return false
+        if !dispatched {
+            extensionContext?.open(url, completionHandler: nil)
+        }
+        return dispatched
     }
 }

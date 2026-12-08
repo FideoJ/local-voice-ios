@@ -12,8 +12,16 @@ struct LogsView: View {
                 Section {
                     Toggle("自动复制到剪贴板", isOn: $controller.autoCopyToClipboard)
                     Toggle("去口语润色（去嗯啊/哎/多余停顿）", isOn: $controller.removeFillers)
-                    Toggle("说一句上一句（停顿分段上屏）", isOn: $controller.sentenceStreamingEnabled)
-                    Toggle("后台语音通道保活（10分钟自动休眠）", isOn: $controller.keepAliveEnabled)
+                    Toggle("实验性：停顿分段上屏（关闭更准）", isOn: $controller.sentenceStreamingEnabled)
+                    Toggle("后台语音通道保活", isOn: $controller.keepAliveEnabled)
+                    if controller.keepAliveEnabled {
+                        Picker("保活自动休眠时长", selection: $controller.keepAliveMinutes) {
+                            Text("10 分钟").tag(10)
+                            Text("30 分钟（推荐）").tag(30)
+                            Text("60 分钟").tag(60)
+                            Text("不自动休眠（手动点休眠）").tag(0)
+                        }
+                    }
                     Toggle("强制使用 iPhone 内置麦", isOn: $controller.preferBuiltInMic)
                     Toggle("后台完成时发送通知横幅", isOn: $controller.backgroundNotificationsEnabled)
                     VStack(alignment: .leading, spacing: 4) {

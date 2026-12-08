@@ -308,7 +308,7 @@ final class VoiceController: ObservableObject {
     @Published var removeFillers: Bool = true {
         didSet { UserDefaults.standard.set(removeFillers, forKey: "lv_remove_fillers") }
     }
-    @Published var sentenceStreamingEnabled: Bool = true {
+    @Published var sentenceStreamingEnabled: Bool = false {
         didSet { UserDefaults.standard.set(sentenceStreamingEnabled, forKey: "lv_sentence_streaming") }
     }
     @Published var keepAliveEnabled: Bool = true {
@@ -316,6 +316,15 @@ final class VoiceController: ObservableObject {
             UserDefaults.standard.set(keepAliveEnabled, forKey: "lv_keep_alive")
             if !keepAliveEnabled && status == .idle {
                 stopKeepAliveSession()
+            }
+        }
+    }
+    /// Auto-sleep timeout in minutes (0 = never auto-sleep, manual only). Resets on every recording.
+    @Published var keepAliveMinutes: Int = 30 {
+        didSet {
+            UserDefaults.standard.set(keepAliveMinutes, forKey: "lv_keep_alive_minutes")
+            if isChannelWarm && status == .idle {
+                scheduleKeepAliveSleep()
             }
         }
     }
@@ -335,7 +344,6 @@ final class VoiceController: ObservableObject {
     private let sampleBuffer = AudioSampleBuffer()
     private var audioEngine: AVAudioEngine?
     private var keepAliveSleepTimer: Timer?
-    private let keepAliveIdleSeconds: TimeInterval = 600 // 10 minutes auto-sleep
     private var pendingModelLoadTask: Task<Void, Error>?
     private var pendingStartAction: PendingStartAction = .none
     private var recordingStartDate: Date?
@@ -368,6 +376,10 @@ final class VoiceController: ObservableObject {
         if ud.object(forKey: "lv_remove_fillers") != nil { removeFillers = ud.bool(forKey: "lv_remove_fillers") }
         if ud.object(forKey: "lv_sentence_streaming") != nil { sentenceStreamingEnabled = ud.bool(forKey: "lv_sentence_streaming") }
         if ud.object(forKey: "lv_keep_alive") != nil { keepAliveEnabled = ud.bool(forKey: "lv_keep_alive") }
+        if ud.object(forKey: "lv_keep_alive_minutes") != nil {
+            let mins = ud.integer(forKey: "lv_keep_alive_minutes")
+            if [0, 10, 30, 60].contains(mins) { keepAliveMinutes = mins }
+        }
         if ud.object(forKey: "lv_bg_notify") != nil { backgroundNotificationsEnabled = ud.bool(forKey: "lv_bg_notify") }
         let savedTimeout = ud.double(forKey: "lv_silence_timeout")
         if savedTimeout >= 0.8 && savedTimeout <= 4.0 {
@@ -511,8 +523,9 @@ final class VoiceController: ObservableObject {
             LocalLoopbackBridge.shared.start()
             LocalLoopbackBridge.shared.updateState("standby", warm: true)
             triggerHaptic(.success)
-            showToast("语音通道已就绪，滑回微信/小红书即可直接说")
-            AppLogger.shared.info("Warm background audio channel activated (auto-sleep in \(Int(keepAliveIdleSeconds/60))m)")
+            showToast("语音通道已就绪，点左上角 ◀ 或右划小白条返回")
+            let desc = keepAliveMinutes == 0 ? "manual sleep" : "auto-sleep in \(keepAliveMinutes)m"
+            AppLogger.shared.info("Warm background audio channel activated (\(desc))")
         } catch {
             let nsErr = error as NSError
             AppLogger.shared.error("Warm channel activation failed [\(nsErr.domain) \(nsErr.code)]: \(nsErr.localizedDescription)")
@@ -538,12 +551,14 @@ final class VoiceController: ObservableObject {
 
     private func scheduleKeepAliveSleep() {
         keepAliveSleepTimer?.invalidate()
-        guard keepAliveEnabled else { return }
-        keepAliveSleepTimer = Timer.scheduledTimer(withTimeInterval: keepAliveIdleSeconds, repeats: false) { [weak self] _ in
+        keepAliveSleepTimer = nil
+        guard keepAliveEnabled, keepAliveMinutes > 0 else { return }
+        let idleSec = TimeInterval(keepAliveMinutes * 60)
+        keepAliveSleepTimer = Timer.scheduledTimer(withTimeInterval: idleSec, repeats: false) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 if case .idle = self.status {
-                    AppLogger.shared.info("Keep-alive idle timeout reached; sleeping audio channel")
+                    AppLogger.shared.info("Keep-alive idle timeout (\(self.keepAliveMinutes)m) reached; sleeping audio channel")
                     self.stopKeepAliveSession()
                 }
             }
@@ -864,8 +879,8 @@ final class VoiceController: ObservableObject {
                         self.silenceProgress = 0
                         let bufferedSec = Double(self.sampleBuffer.count) / 16000.0
                         let quietFor = Date().timeIntervalSince(lastSpeech)
-                        let segPause = max(0.9, min(1.3, self.silenceTimeoutSec * 0.75))
-                        if (bufferedSec >= 1.8 && quietFor >= segPause) || bufferedSec >= 18.0 {
+                        let segPause = max(1.8, min(2.4, self.silenceTimeoutSec + 0.5))
+                        if (bufferedSec >= 4.5 && quietFor >= segPause) || bufferedSec >= 20.0 {
                             self.triggerSegmentFlush(sessionId: self.recordingSessionId)
                         }
                     } else {
@@ -879,7 +894,7 @@ final class VoiceController: ObservableObject {
             AppLogger.shared.error("Failed to start recording [\(nsErr.domain) \(nsErr.code)]: \(nsErr.localizedDescription)")
             let isBg = UIApplication.shared.applicationState != .active
             if isBg {
-                status = .error("iOS 限制后台冷启动开麦（\(nsErr.code)）：请点键盘蓝色「激活离线语音通道」预热一次，之后 10 分钟内即可免跳转直接说")
+                status = .error("iOS 限制后台冷启动开麦（\(nsErr.code)）：请点键盘蓝色「激活离线语音通道」预热一次，之后即可持续免跳转直接说")
             } else {
                 status = .error("启动录音失败：\(nsErr.localizedDescription)")
             }

@@ -125,7 +125,7 @@ struct ContentView: View {
             case .ready:
                 if controller.isChannelWarm {
                     HStack(spacing: 8) {
-                        Text("🟢 后台语音通道热待机中 · 滑回微信即可直接说")
+                        Text("🟢 通道已就绪 · 点左上角 ◀ 或右划小白条返回")
                             .font(.caption2.weight(.medium))
                             .foregroundStyle(.green)
                         Spacer()
