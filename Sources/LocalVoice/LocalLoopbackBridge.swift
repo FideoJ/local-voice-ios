@@ -2,15 +2,16 @@ import Darwin
 import Foundation
 
 /// Pure loopback (127.0.0.1) IPC server + Darwin notification broadcaster.
-/// Allows the LocalVoiceKeyboard extension to receive offline transcription results
-/// directly from the main app WITHOUT requiring paid App Group entitlements or
-/// triggering iOS pasteboard permission prompts.
+/// Supports both result push (/latest) and zero-jump keyboard remote control
+/// (/toggle, /start, /stop, /cancel, /sleep) without App Groups.
 final class LocalLoopbackBridge: @unchecked Sendable {
     static let shared = LocalLoopbackBridge()
 
     static let port: UInt16 = 18923
     static let resultReadyNotification = "io.github.fideoj.localvoice.resultReady"
     static let stateChangedNotification = "io.github.fideoj.localvoice.stateChanged"
+
+    var onCommand: ((String) -> Void)?
 
     private let stateLock = NSLock()
     private let acceptQueue = DispatchQueue(label: "io.github.fideoj.localvoice.bridge", qos: .userInitiated)
@@ -19,6 +20,7 @@ final class LocalLoopbackBridge: @unchecked Sendable {
     private var isRunning = false
 
     private var currentState: String = "idle"
+    private var isChannelWarm: Bool = false
     private var latestId: String = ""
     private var latestText: String = ""
     private var latestTimestamp: TimeInterval = 0
@@ -41,10 +43,15 @@ final class LocalLoopbackBridge: @unchecked Sendable {
         }
     }
 
-    func updateState(_ state: String) {
+    func updateState(_ state: String, warm: Bool? = nil) {
         stateLock.lock()
-        let changed = (currentState != state)
+        let prevState = currentState
+        let prevWarm = isChannelWarm
         currentState = state
+        if let warm {
+            isChannelWarm = warm
+        }
+        let changed = (prevState != currentState) || (prevWarm != isChannelWarm)
         stateLock.unlock()
         if changed {
             postDarwinNotification(Self.stateChangedNotification)
@@ -52,7 +59,7 @@ final class LocalLoopbackBridge: @unchecked Sendable {
     }
 
     @discardableResult
-    func publishResult(text: String, model: String, keepState: String? = nil) -> String {
+    func publishResult(text: String, model: String, keepState: String? = nil, warm: Bool? = nil) -> String {
         let id = UUID().uuidString
         stateLock.lock()
         latestId = id
@@ -62,7 +69,10 @@ final class LocalLoopbackBridge: @unchecked Sendable {
         if let keepState {
             currentState = keepState
         } else {
-            currentState = "idle"
+            currentState = isChannelWarm ? "standby" : "idle"
+        }
+        if let warm {
+            isChannelWarm = warm
         }
         stateLock.unlock()
 
@@ -161,6 +171,19 @@ final class LocalLoopbackBridge: @unchecked Sendable {
         let firstLine = request.split(separator: "\r\n").first.map(String.init) ?? ""
         let path = firstLine.split(separator: " ").dropFirst().first.map(String.init) ?? "/latest"
 
+        var dispatchedCommand: String? = nil
+        if path.hasPrefix("/toggle") {
+            dispatchedCommand = "toggle"
+        } else if path.hasPrefix("/start") {
+            dispatchedCommand = "start"
+        } else if path.hasPrefix("/stop") {
+            dispatchedCommand = "stop"
+        } else if path.hasPrefix("/cancel") {
+            dispatchedCommand = "cancel"
+        } else if path.hasPrefix("/sleep") {
+            dispatchedCommand = "sleep"
+        }
+
         let payload: [String: Any]
         stateLock.lock()
         if path.hasPrefix("/latest") && !latestId.isEmpty {
@@ -168,12 +191,18 @@ final class LocalLoopbackBridge: @unchecked Sendable {
         }
         payload = [
             "state": currentState,
+            "warm": isChannelWarm,
             "id": latestId,
             "text": latestText,
             "model": latestModel,
             "ts": latestTimestamp,
+            "accepted": dispatchedCommand != nil,
         ]
         stateLock.unlock()
+
+        if let cmd = dispatchedCommand, let handler = onCommand {
+            handler(cmd)
+        }
 
         let bodyData = (try? JSONSerialization.data(withJSONObject: payload)) ?? Data("{}".utf8)
         let header = "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: \(bodyData.count)\r\nConnection: close\r\n\r\n"

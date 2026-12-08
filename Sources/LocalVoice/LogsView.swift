@@ -13,6 +13,7 @@ struct LogsView: View {
                     Toggle("自动复制到剪贴板", isOn: $controller.autoCopyToClipboard)
                     Toggle("去口语润色（去嗯啊/哎/多余停顿）", isOn: $controller.removeFillers)
                     Toggle("说一句上一句（停顿分段上屏）", isOn: $controller.sentenceStreamingEnabled)
+                    Toggle("后台语音通道保活（10分钟自动休眠）", isOn: $controller.keepAliveEnabled)
                     Toggle("强制使用 iPhone 内置麦", isOn: $controller.preferBuiltInMic)
                     Toggle("后台完成时发送通知横幅", isOn: $controller.backgroundNotificationsEnabled)
                     VStack(alignment: .leading, spacing: 4) {

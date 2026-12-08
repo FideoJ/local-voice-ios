@@ -3,6 +3,7 @@ import UIKit
 
 private struct BridgePayload: Decodable {
     let state: String
+    let warm: Bool?
     let id: String
     let text: String
     let model: String
@@ -10,14 +11,13 @@ private struct BridgePayload: Decodable {
 }
 
 /// Ultra-lightweight UIKit Keyboard Extension (<10 MB RAM, zero ML model in extension).
-/// Receives offline transcription results directly from the LocalVoice main app via
-/// 127.0.0.1 loopback + Darwin notifications and auto-inserts into any app via
-/// textDocumentProxy.insertText(...) — no App Group required, works on free Apple ID.
+/// When LocalVoice's background audio channel is warm, tapping the big mic button directly
+/// starts/stops offline recording over 127.0.0.1 with ZERO app switch and auto-inserts text.
 final class KeyboardViewController: UIInputViewController {
     private static let resultReadyNotification = "io.github.fideoj.localvoice.resultReady"
     private static let stateChangedNotification = "io.github.fideoj.localvoice.stateChanged"
     private static let lastInsertedKey = "lv_kb_last_inserted_id_v1"
-    private static let bridgeURL = URL(string: "http://127.0.0.1:18923/latest")!
+    private static let baseURL = "http://127.0.0.1:18923"
 
     private let statusLabel = UILabel()
     private let previewLabel = UILabel()
@@ -25,6 +25,7 @@ final class KeyboardViewController: UIInputViewController {
     private let insertLastButton = UIButton(type: .system)
     private let undoButton = UIButton(type: .system)
     private let globeButton = UIButton(type: .system)
+    private let sleepButton = UIButton(type: .system)
     private let backspaceButton = UIButton(type: .system)
     private let returnButton = UIButton(type: .system)
 
@@ -32,13 +33,14 @@ final class KeyboardViewController: UIInputViewController {
     private var cachedRemoteText: String = ""
     private var backspaceTimer: Timer?
     private var statusPollTimer: Timer?
-    private var lastBridgeState: String = "idle"
+    private var lastBridgeState: String = "offline"
+    private var isBridgeWarm: Bool = false
     private var hasRegisteredDarwin = false
 
     private lazy var urlSession: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
-        cfg.timeoutIntervalForRequest = 1.2
-        cfg.timeoutIntervalForResource = 1.5
+        cfg.timeoutIntervalForRequest = 0.8
+        cfg.timeoutIntervalForResource = 1.2
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         return URLSession(configuration: cfg)
     }()
@@ -58,7 +60,6 @@ final class KeyboardViewController: UIInputViewController {
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
-        updateGlobeVisibility()
         pollBridge(autoInsertIfFresh: true)
         startLightPolling()
     }
@@ -69,11 +70,6 @@ final class KeyboardViewController: UIInputViewController {
         statusPollTimer = nil
         backspaceTimer?.invalidate()
         backspaceTimer = nil
-    }
-
-    override func textDidChange(_ textInput: UITextInput?) {
-        super.textDidChange(textInput)
-        updateGlobeVisibility()
     }
 
     // MARK: - UI Construction
@@ -92,7 +88,7 @@ final class KeyboardViewController: UIInputViewController {
             root.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -10),
             root.topAnchor.constraint(equalTo: view.topAnchor, constant: 8),
             root.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -8),
-            view.heightAnchor.constraint(greaterThanOrEqualToConstant: 212),
+            view.heightAnchor.constraint(greaterThanOrEqualToConstant: 214),
         ])
 
         // 1. Top status & preview card
@@ -106,13 +102,13 @@ final class KeyboardViewController: UIInputViewController {
 
         statusLabel.font = .systemFont(ofSize: 12, weight: .semibold)
         statusLabel.textColor = .secondaryLabel
-        statusLabel.text = "按侧边操作按钮说话，说完自动直接上屏"
+        statusLabel.text = "检测离线语音通道中…"
 
         previewLabel.font = .systemFont(ofSize: 13, weight: .regular)
         previewLabel.textColor = .label
         previewLabel.numberOfLines = 2
         previewLabel.text = hasFullAccess
-            ? "无需跳转 App · 100% 本地离线"
+            ? "点下方蓝键激活一次通道，之后 10 分钟内免跳转直接说"
             : "请在「设置 → 键盘 → LocalVoice 语音」开启允许完全访问（仅用于本机通信，不联网）"
 
         statusCard.addArrangedSubview(statusLabel)
@@ -142,7 +138,7 @@ final class KeyboardViewController: UIInputViewController {
 
         configureButton(
             mainActionButton,
-            title: " 语音录音（操作按钮免跳转）",
+            title: "激活离线语音通道",
             systemImage: "mic.fill",
             bg: .systemBlue,
             fg: .white
@@ -156,7 +152,7 @@ final class KeyboardViewController: UIInputViewController {
             bg: .secondarySystemBackground,
             fg: .label
         )
-        insertLastButton.widthAnchor.constraint(equalToConstant: 74).isActive = true
+        insertLastButton.widthAnchor.constraint(equalToConstant: 70).isActive = true
         insertLastButton.addTarget(self, action: #selector(handleInsertLastTap), for: .touchUpInside)
 
         configureButton(
@@ -166,7 +162,7 @@ final class KeyboardViewController: UIInputViewController {
             bg: .secondarySystemBackground,
             fg: .label
         )
-        undoButton.widthAnchor.constraint(equalToConstant: 74).isActive = true
+        undoButton.widthAnchor.constraint(equalToConstant: 70).isActive = true
         undoButton.isEnabled = false
         undoButton.addTarget(self, action: #selector(handleUndoTap), for: .touchUpInside)
 
@@ -175,20 +171,31 @@ final class KeyboardViewController: UIInputViewController {
         actionRow.addArrangedSubview(undoButton)
         root.addArrangedSubview(actionRow)
 
-        // 4. Bottom system row: Globe / Switch Back | Backspace | Return
+        // 4. Bottom system row: Globe | Sleep | Backspace | Return
         let bottomRow = UIStackView()
         bottomRow.axis = .horizontal
-        bottomRow.spacing = 8
+        bottomRow.spacing = 6
         bottomRow.heightAnchor.constraint(equalToConstant: 40).isActive = true
 
         configureButton(
             globeButton,
-            title: "切回输入法",
+            title: "切回",
             systemImage: "globe",
             bg: .tertiarySystemFill,
             fg: .label
         )
         globeButton.addTarget(self, action: #selector(handleSwitchKeyboard(_:for:)), for: .allTouchEvents)
+
+        configureButton(
+            sleepButton,
+            title: "休眠",
+            systemImage: "moon.zzz",
+            bg: .tertiarySystemFill,
+            fg: .secondaryLabel
+        )
+        sleepButton.widthAnchor.constraint(equalToConstant: 70).isActive = true
+        sleepButton.isHidden = true
+        sleepButton.addTarget(self, action: #selector(handleSleepTap), for: .touchUpInside)
 
         configureButton(
             backspaceButton,
@@ -197,7 +204,7 @@ final class KeyboardViewController: UIInputViewController {
             bg: .tertiarySystemFill,
             fg: .label
         )
-        backspaceButton.widthAnchor.constraint(equalToConstant: 72).isActive = true
+        backspaceButton.widthAnchor.constraint(equalToConstant: 64).isActive = true
         backspaceButton.addTarget(self, action: #selector(handleBackspaceDown), for: .touchDown)
         backspaceButton.addTarget(self, action: #selector(handleBackspaceUp), for: [.touchUpInside, .touchUpOutside, .touchCancel])
 
@@ -208,10 +215,11 @@ final class KeyboardViewController: UIInputViewController {
             bg: .tertiarySystemFill,
             fg: .label
         )
-        returnButton.widthAnchor.constraint(equalToConstant: 86).isActive = true
+        returnButton.widthAnchor.constraint(equalToConstant: 76).isActive = true
         returnButton.addTarget(self, action: #selector(handleReturnTap), for: .touchUpInside)
 
         bottomRow.addArrangedSubview(globeButton)
+        bottomRow.addArrangedSubview(sleepButton)
         bottomRow.addArrangedSubview(backspaceButton)
         bottomRow.addArrangedSubview(returnButton)
         root.addArrangedSubview(bottomRow)
@@ -243,9 +251,15 @@ final class KeyboardViewController: UIInputViewController {
         b.configuration = config
     }
 
-    private func updateGlobeVisibility() {
-        // Keep quick switch-back button always available so user can return to Apple keyboard in 1 tap
-        globeButton.isHidden = false
+    private func setMainButton(title: String, image: String, bg: UIColor) {
+        var config = mainActionButton.configuration ?? UIButton.Configuration.filled()
+        config.baseBackgroundColor = bg
+        config.baseForegroundColor = .white
+        config.image = UIImage(systemName: image)
+        var attr = AttributedString(title)
+        attr.font = .systemFont(ofSize: 13, weight: .semibold)
+        config.attributedTitle = attr
+        mainActionButton.configuration = config
     }
 
     // MARK: - Darwin IPC + Localhost Bridge
@@ -298,21 +312,68 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func pollBridge(autoInsertIfFresh: Bool) {
-        guard hasFullAccess else { return }
-        let task = urlSession.dataTask(with: Self.bridgeURL) { [weak self] data, _, _ in
-            guard let self, let data,
-                  let payload = try? JSONDecoder().decode(BridgePayload.self, from: data) else {
-                return
-            }
-            DispatchQueue.main.async {
-                self.applyBridgePayload(payload, autoInsertIfFresh: autoInsertIfFresh)
+        guard hasFullAccess, let url = URL(string: "\(Self.baseURL)/latest") else { return }
+        let task = urlSession.dataTask(with: url) { [weak self] data, _, error in
+            guard let self else { return }
+            if let data, let payload = try? JSONDecoder().decode(BridgePayload.self, from: data) {
+                DispatchQueue.main.async {
+                    self.applyBridgePayload(payload, autoInsertIfFresh: autoInsertIfFresh)
+                }
+            } else if error != nil {
+                DispatchQueue.main.async {
+                    self.applyOfflineState()
+                }
             }
         }
         task.resume()
     }
 
+    private func sendBridgeCommand(_ path: String, fallbackToWakeApp: Bool) {
+        guard hasFullAccess, let url = URL(string: "\(Self.baseURL)\(path)") else {
+            if fallbackToWakeApp, let wake = URL(string: "localvoice://warmup") {
+                openHostURL(wake)
+            }
+            return
+        }
+        let task = urlSession.dataTask(with: url) { [weak self] data, _, error in
+            guard let self else { return }
+            DispatchQueue.main.async {
+                if let data, let payload = try? JSONDecoder().decode(BridgePayload.self, from: data) {
+                    if (payload.warm ?? false) || payload.state == "recording" || payload.state == "standby" {
+                        self.applyBridgePayload(payload, autoInsertIfFresh: false)
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+                            self?.pollBridge(autoInsertIfFresh: true)
+                        }
+                    } else if fallbackToWakeApp, let wake = URL(string: "localvoice://warmup") {
+                        self.openHostURL(wake)
+                    }
+                } else if error != nil, fallbackToWakeApp, let wake = URL(string: "localvoice://warmup") {
+                    self.openHostURL(wake)
+                }
+            }
+        }
+        task.resume()
+    }
+
+    private func applyOfflineState() {
+        lastBridgeState = "offline"
+        isBridgeWarm = false
+        sleepButton.isHidden = true
+        setMainButton(title: "激活离线语音通道", image: "bolt.fill", bg: .systemBlue)
+        statusLabel.text = "⚪ 语音通道未激活（点下方蓝键 1 秒激活）"
+        statusLabel.textColor = .secondaryLabel
+        if !cachedRemoteText.isEmpty {
+            previewLabel.text = "最近：\(cachedRemoteText)"
+        } else {
+            previewLabel.text = "激活后滑回当前 App，10 分钟内点此键或操作按钮零跳转直接说"
+        }
+    }
+
     private func applyBridgePayload(_ payload: BridgePayload, autoInsertIfFresh: Bool) {
         lastBridgeState = payload.state
+        isBridgeWarm = (payload.warm ?? false) || payload.state == "recording" || payload.state == "standby"
+        sleepButton.isHidden = !isBridgeWarm
+
         if !payload.text.isEmpty {
             cachedRemoteText = payload.text
         }
@@ -330,28 +391,43 @@ final class KeyboardViewController: UIInputViewController {
 
         switch payload.state {
         case "recording":
-            statusLabel.text = justInserted ? "🔴 已上屏一段 · 继续聆听中…" : "🔴 正在离线录音中…"
+            setMainButton(title: "正在说话 · 点此结束", image: "stop.fill", bg: .systemRed)
+            statusLabel.text = justInserted ? "🔴 已上屏一段 · 继续聆听中…" : "🔴 正在离线录音（免跳转）…"
             statusLabel.textColor = .systemRed
-            previewLabel.text = justInserted ? payload.text : "说完停顿约 1 秒可自动分段上屏，再按操作按钮结束"
-            mainActionButton.configuration?.baseBackgroundColor = .systemRed
+            previewLabel.text = justInserted ? payload.text : "自然停顿约 1 秒自动分段上屏，说完点红键或操作按钮结束"
         case "transcribing":
+            setMainButton(title: "本地识别中…", image: "waveform", bg: .systemOrange)
             statusLabel.text = "⏳ 本地离线推理中…"
             statusLabel.textColor = .systemOrange
             previewLabel.text = justInserted ? payload.text : "即将自动写入输入框"
-            mainActionButton.configuration?.baseBackgroundColor = .systemOrange
+        case "standby":
+            setMainButton(title: "点此直接说话（免跳转）", image: "mic.fill", bg: .systemBlue)
+            if justInserted {
+                statusLabel.text = "✅ 已自动上屏 · 通道热待机中"
+                statusLabel.textColor = .systemGreen
+                previewLabel.text = payload.text
+            } else {
+                statusLabel.text = "🟢 离线通道就绪 · 直接点蓝键或按操作按钮说话"
+                statusLabel.textColor = .systemGreen
+                previewLabel.text = payload.text.isEmpty ? "无需跳转 App · 10 分钟无操作自动休眠" : "最近：\(payload.text)"
+            }
         default:
-            mainActionButton.configuration?.baseBackgroundColor = .systemBlue
+            if isBridgeWarm {
+                setMainButton(title: "点此直接说话（免跳转）", image: "mic.fill", bg: .systemBlue)
+            } else {
+                setMainButton(title: "激活离线语音通道", image: "bolt.fill", bg: .systemBlue)
+            }
             if justInserted {
                 statusLabel.text = "✅ 已自动上屏（\(payload.model.isEmpty ? "LocalVoice" : payload.model)）"
                 statusLabel.textColor = .systemGreen
                 previewLabel.text = payload.text
-            } else if !payload.text.isEmpty {
-                statusLabel.text = "按侧边操作按钮直接说话（自动上屏）"
+            } else if !isBridgeWarm {
+                statusLabel.text = "⚪ 语音通道休眠中 · 点蓝键激活一次后免跳转"
                 statusLabel.textColor = .secondaryLabel
-                previewLabel.text = "最近：\(payload.text)"
+                previewLabel.text = payload.text.isEmpty ? "激活后 10 分钟内可直接在键盘内开麦上屏" : "最近：\(payload.text)"
             } else {
-                statusLabel.text = "按侧边操作按钮直接说话（自动上屏）"
-                statusLabel.textColor = .secondaryLabel
+                statusLabel.text = "🟢 离线通道就绪 · 直接说话"
+                statusLabel.textColor = .systemGreen
             }
         }
     }
@@ -366,9 +442,27 @@ final class KeyboardViewController: UIInputViewController {
     // MARK: - Button Actions
 
     @objc private func handleMainActionTap() {
-        // If user taps the mic button inside keyboard directly, wake LocalVoice via URL scheme
-        guard let url = URL(string: "localvoice://record") else { return }
-        openHostURL(url)
+        if isBridgeWarm {
+            // Channel is warm! Toggle recording directly in background over 127.0.0.1 with ZERO app switch!
+            statusLabel.text = lastBridgeState == "recording" ? "正在结束并识别…" : "正在开启离线录音…"
+            sendBridgeCommand("/toggle", fallbackToWakeApp: true)
+        } else {
+            // Cold start: open LocalVoice briefly once to activate foreground AVAudioSession keep-alive
+            statusLabel.text = "正在唤起 LocalVoice 激活语音通道…"
+            if let wake = URL(string: "localvoice://warmup") {
+                let opened = openHostURL(wake)
+                if !opened {
+                    statusLabel.text = "请手动切到 LocalVoice 点一下「预热键盘通道」"
+                    statusLabel.textColor = .systemOrange
+                }
+            }
+        }
+    }
+
+    @objc private func handleSleepTap() {
+        sendBridgeCommand("/sleep", fallbackToWakeApp: false)
+        statusLabel.text = "已休眠离线语音通道"
+        statusLabel.textColor = .secondaryLabel
     }
 
     @objc private func handleInsertLastTap() {
@@ -385,7 +479,7 @@ final class KeyboardViewController: UIInputViewController {
             previewLabel.text = clip
         } else {
             pollBridge(autoInsertIfFresh: true)
-            statusLabel.text = "暂无可插入内容，请按侧边操作按钮说话"
+            statusLabel.text = "暂无可插入内容"
             statusLabel.textColor = .secondaryLabel
         }
     }
@@ -426,16 +520,25 @@ final class KeyboardViewController: UIInputViewController {
         textDocumentProxy.insertText("\n")
     }
 
-    /// Opens main app URL scheme via responder chain without directly referencing UIApplication.shared.
-    private func openHostURL(_ url: URL) {
-        let selector = NSSelectorFromString("openURL:")
+    /// iOS 18+ safe responder-chain openURL:options:completionHandler: (works under APPLICATION_EXTENSION_API_ONLY=YES).
+    @discardableResult
+    private func openHostURL(_ url: URL) -> Bool {
+        let modernSel = NSSelectorFromString("openURL:options:completionHandler:")
+        let legacySel = NSSelectorFromString("openURL:")
         var responder: UIResponder? = self
         while let r = responder {
-            if r.responds(to: selector) {
-                _ = r.perform(selector, with: url)
-                return
+            if r.responds(to: modernSel), let imp = r.method(for: modernSel) {
+                typealias OpenFunc = @convention(c) (AnyObject, Selector, NSURL, NSDictionary, AnyObject?) -> Void
+                let fn = unsafeBitCast(imp, to: OpenFunc.self)
+                fn(r, modernSel, url as NSURL, NSDictionary(), nil)
+                return true
+            }
+            if r.responds(to: legacySel) {
+                _ = r.perform(legacySel, with: url)
+                return true
             }
             responder = r.next
         }
+        return false
     }
 }

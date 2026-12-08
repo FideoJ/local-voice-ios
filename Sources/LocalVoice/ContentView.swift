@@ -123,10 +123,33 @@ struct ContentView: View {
 
             switch modelManager.state {
             case .ready:
-                if modelManager.selectedModel.supportsNativeHotwords {
-                    Text("支持不跳转后台录音 · 原生热词 \(hotwordStore.promptHotwords.count) 个 · 100% 离线")
+                if controller.isChannelWarm {
+                    HStack(spacing: 8) {
+                        Text("🟢 后台语音通道热待机中 · 滑回微信即可直接说")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.green)
+                        Spacer()
+                        Button("休眠") {
+                            controller.stopKeepAliveSession()
+                        }
                         .font(.caption2)
-                        .foregroundStyle(.secondary)
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    }
+                } else if modelManager.selectedModel.supportsNativeHotwords {
+                    HStack(spacing: 8) {
+                        Text("原生热词 \(hotwordStore.promptHotwords.count) 个 · 100% 离线")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("预热键盘通道") {
+                            Task { await controller.activateWarmChannel() }
+                        }
+                        .font(.caption2)
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        .disabled(isRecording || isBusy)
+                    }
                 } else {
                     Text("轻量离线模式 · 建议切换为 Qwen3-ASR 0.6B 获得更高准确率")
                         .font(.caption2)
@@ -246,17 +269,17 @@ struct ContentView: View {
                 }
             }
 
-            // Quick return pills: copy & jump straight back to WeChat / Feishu / Notes
+            // Quick return pills: jump straight back to WeChat / Feishu / Notes when text ready or warm channel active
             let quickApps = controller.installedQuickReturnApps
-            if !controller.latestText.isEmpty && !quickApps.isEmpty {
+            if (!controller.latestText.isEmpty || controller.isChannelWarm) && !quickApps.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
-                        Text("复制并跳回:")
+                        Text(controller.latestText.isEmpty ? "返回原App:" : "复制并跳回:")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                         ForEach(quickApps) { app in
                             Button {
-                                controller.openQuickReturnApp(app, copyLatestFirst: true)
+                                controller.openQuickReturnApp(app, copyLatestFirst: !controller.latestText.isEmpty)
                             } label: {
                                 Label(app.title, systemImage: app.icon)
                                     .font(.caption2.weight(.medium))

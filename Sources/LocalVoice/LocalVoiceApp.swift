@@ -15,11 +15,13 @@ struct LocalVoiceApp: App {
                     await controller.warmUpIfReady()
                 }
                 .onOpenURL { url in
-                    // Support URL schemes: localvoice://record, localvoice://stop, localvoice://cancel
+                    // Support URL schemes: localvoice://warmup, localvoice://record, localvoice://stop, localvoice://cancel
                     guard url.scheme == "localvoice" else { return }
                     let host = (url.host ?? "").lowercased()
                     Task {
                         switch host {
+                        case "warmup":
+                            await controller.activateWarmChannel()
                         case "cancel":
                             controller.cancelRecording()
                         case "stop":

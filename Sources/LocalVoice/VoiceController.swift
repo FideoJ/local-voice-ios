@@ -44,11 +44,27 @@ struct QuickReturnApp: Identifiable {
 final class AudioSampleBuffer: @unchecked Sendable {
     private let lock = NSLock()
     private var samples: [Float] = []
+    private var capturing: Bool = false
 
-    func append(_ newSamples: [Float]) {
+    var isCapturing: Bool {
         lock.lock()
-        samples.append(contentsOf: newSamples)
+        let c = capturing
         lock.unlock()
+        return c
+    }
+
+    func setCapturing(_ value: Bool) {
+        lock.lock()
+        capturing = value
+        lock.unlock()
+    }
+
+    func appendIfCapturing(_ newSamples: [Float]) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard capturing else { return false }
+        samples.append(contentsOf: newSamples)
+        return true
     }
 
     func reset() {
@@ -264,6 +280,7 @@ final class VoiceController: ObservableObject {
     @Published var latestText: String = ""
     @Published var history: [TranscriptEntry] = []
     @Published var toastMessage: String?
+    @Published var isChannelWarm: Bool = false
 
     @Published var autoCopyToClipboard: Bool = true {
         didSet { UserDefaults.standard.set(autoCopyToClipboard, forKey: "lv_auto_copy") }
@@ -275,7 +292,12 @@ final class VoiceController: ObservableObject {
         didSet { UserDefaults.standard.set(silenceTimeoutSec, forKey: "lv_silence_timeout") }
     }
     @Published var preferBuiltInMic: Bool = false {
-        didSet { UserDefaults.standard.set(preferBuiltInMic, forKey: "lv_prefer_builtin_mic") }
+        didSet {
+            UserDefaults.standard.set(preferBuiltInMic, forKey: "lv_prefer_builtin_mic")
+            if oldValue != preferBuiltInMic && isChannelWarm && status == .idle {
+                stopKeepAliveSession()
+            }
+        }
     }
     @Published var holdToTalkMode: Bool = false {
         didSet { UserDefaults.standard.set(holdToTalkMode, forKey: "lv_hold_to_talk") }
@@ -288,6 +310,14 @@ final class VoiceController: ObservableObject {
     }
     @Published var sentenceStreamingEnabled: Bool = true {
         didSet { UserDefaults.standard.set(sentenceStreamingEnabled, forKey: "lv_sentence_streaming") }
+    }
+    @Published var keepAliveEnabled: Bool = true {
+        didSet {
+            UserDefaults.standard.set(keepAliveEnabled, forKey: "lv_keep_alive")
+            if !keepAliveEnabled && status == .idle {
+                stopKeepAliveSession()
+            }
+        }
     }
     @Published var backgroundNotificationsEnabled: Bool = false {
         didSet {
@@ -304,6 +334,8 @@ final class VoiceController: ObservableObject {
     private let runner = OfflineRecognizerRunner()
     private let sampleBuffer = AudioSampleBuffer()
     private var audioEngine: AVAudioEngine?
+    private var keepAliveSleepTimer: Timer?
+    private let keepAliveIdleSeconds: TimeInterval = 600 // 10 minutes auto-sleep
     private var pendingModelLoadTask: Task<Void, Error>?
     private var pendingStartAction: PendingStartAction = .none
     private var recordingStartDate: Date?
@@ -323,6 +355,7 @@ final class VoiceController: ObservableObject {
     private var isFlushingSegment: Bool = false
     private var pendingSegmentFlushTask: Task<Void, Never>?
     private var memoryWarningObserver: NSObjectProtocol?
+    private var audioInterruptionObserver: NSObjectProtocol?
     private let historyKey = "local_voice_history_v1"
 
     private init() {
@@ -334,17 +367,23 @@ final class VoiceController: ObservableObject {
         if ud.object(forKey: "lv_append_mode") != nil { appendMode = ud.bool(forKey: "lv_append_mode") }
         if ud.object(forKey: "lv_remove_fillers") != nil { removeFillers = ud.bool(forKey: "lv_remove_fillers") }
         if ud.object(forKey: "lv_sentence_streaming") != nil { sentenceStreamingEnabled = ud.bool(forKey: "lv_sentence_streaming") }
+        if ud.object(forKey: "lv_keep_alive") != nil { keepAliveEnabled = ud.bool(forKey: "lv_keep_alive") }
         if ud.object(forKey: "lv_bg_notify") != nil { backgroundNotificationsEnabled = ud.bool(forKey: "lv_bg_notify") }
         let savedTimeout = ud.double(forKey: "lv_silence_timeout")
         if savedTimeout >= 0.8 && savedTimeout <= 4.0 {
             silenceTimeoutSec = savedTimeout
         }
         loadHistory()
-        setupMemoryWarningHandler()
+        setupSystemObservers()
+        LocalLoopbackBridge.shared.onCommand = { [weak self] cmd in
+            Task { @MainActor [weak self] in
+                await self?.handleRemoteBridgeCommand(cmd)
+            }
+        }
         LocalLoopbackBridge.shared.start()
     }
 
-    private func setupMemoryWarningHandler() {
+    private func setupSystemObservers() {
         memoryWarningObserver = NotificationCenter.default.addObserver(
             forName: UIApplication.didReceiveMemoryWarningNotification,
             object: nil,
@@ -355,6 +394,28 @@ final class VoiceController: ObservableObject {
                 if case .idle = self.status {
                     AppLogger.shared.warn("Memory warning received while idle; unloading model from RAM")
                     self.runner.unload()
+                }
+            }
+        }
+
+        audioInterruptionObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            guard let info = note.userInfo,
+                  let rawType = info[AVAudioSessionInterruptionTypeKey] as? UInt,
+                  let type = AVAudioSession.InterruptionType(rawValue: rawType) else {
+                return
+            }
+            if type == .began {
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    AppLogger.shared.warn("Audio session interrupted by system/call; releasing warm channel")
+                    if case .recording = self.status {
+                        self.cancelRecording()
+                    }
+                    self.stopKeepAliveSession()
                 }
             }
         }
@@ -396,6 +457,210 @@ final class VoiceController: ObservableObject {
         if modelManager.isInstalled(model) {
             await warmUpIfReady()
         }
+    }
+
+    func handleRemoteBridgeCommand(_ cmd: String) async {
+        AppLogger.shared.info("Remote keyboard command: /\(cmd)")
+        switch cmd {
+        case "toggle":
+            if case .recording = status {
+                await stopAndTranscribe(isBackgroundFlow: true)
+            } else if case .transcribing = status {
+                return
+            } else {
+                await startRecording(allowAutoStop: false, allowStreaming: true)
+            }
+        case "start":
+            await startRecording(allowAutoStop: false, allowStreaming: true)
+        case "stop":
+            await stopAndTranscribe(isBackgroundFlow: true)
+        case "cancel":
+            cancelRecording()
+        case "sleep":
+            if case .recording = status {
+                cancelRecording()
+            }
+            stopKeepAliveSession()
+        default:
+            break
+        }
+    }
+
+    /// Activates foreground AVAudioSession keep-alive so the keyboard extension and Action Button
+    /// can record in the background with ZERO app switching for the next 10 minutes.
+    func activateWarmChannel() async {
+        guard modelManager.isModelInstalled else {
+            status = .error("请先下载 \(modelManager.selectedModel.displayName)")
+            return
+        }
+        let granted = await requestMicPermission()
+        guard granted else {
+            status = .error("未获得麦克风权限，请在系统设置中开启")
+            return
+        }
+        let loadSpec = currentLoadSpec()
+        pendingModelLoadTask = Task {
+            try await self.runner.load(spec: loadSpec)
+        }
+        do {
+            try ensureAudioEngineRunning()
+            sampleBuffer.setCapturing(false)
+            sampleBuffer.reset()
+            isChannelWarm = true
+            scheduleKeepAliveSleep()
+            LocalLoopbackBridge.shared.start()
+            LocalLoopbackBridge.shared.updateState("standby", warm: true)
+            triggerHaptic(.success)
+            showToast("语音通道已就绪，滑回微信/小红书即可直接说")
+            AppLogger.shared.info("Warm background audio channel activated (auto-sleep in \(Int(keepAliveIdleSeconds/60))m)")
+        } catch {
+            let nsErr = error as NSError
+            AppLogger.shared.error("Warm channel activation failed [\(nsErr.domain) \(nsErr.code)]: \(nsErr.localizedDescription)")
+            status = .error("激活语音通道失败：\(nsErr.localizedDescription)")
+        }
+    }
+
+    func stopKeepAliveSession() {
+        keepAliveSleepTimer?.invalidate()
+        keepAliveSleepTimer = nil
+        sampleBuffer.setCapturing(false)
+        sampleBuffer.reset()
+        if let engine = audioEngine {
+            engine.inputNode.removeTap(onBus: 0)
+            engine.stop()
+            audioEngine = nil
+        }
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        isChannelWarm = false
+        LocalLoopbackBridge.shared.updateState("idle", warm: false)
+        AppLogger.shared.info("Background audio channel put to sleep")
+    }
+
+    private func scheduleKeepAliveSleep() {
+        keepAliveSleepTimer?.invalidate()
+        guard keepAliveEnabled else { return }
+        keepAliveSleepTimer = Timer.scheduledTimer(withTimeInterval: keepAliveIdleSeconds, repeats: false) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if case .idle = self.status {
+                    AppLogger.shared.info("Keep-alive idle timeout reached; sleeping audio channel")
+                    self.stopKeepAliveSession()
+                }
+            }
+        }
+    }
+
+    private func ensureAudioEngineRunning() throws {
+        if let existing = audioEngine, existing.isRunning {
+            return
+        }
+        // Clean up any stale stopped engine before rebuilding
+        if let stale = audioEngine {
+            stale.inputNode.removeTap(onBus: 0)
+            stale.stop()
+            audioEngine = nil
+        }
+
+        let session = AVAudioSession.sharedInstance()
+        let isForeground = UIApplication.shared.applicationState == .active
+
+        if isForeground {
+            var options: AVAudioSession.CategoryOptions = [.mixWithOthers, .defaultToSpeaker]
+            if !preferBuiltInMic {
+                options.insert(.allowBluetooth)
+            }
+            try session.setCategory(.playAndRecord, mode: .default, options: options)
+            try session.setActive(true)
+        } else {
+            // Background cold activation: try pure .record first (highest success rate under iOS 18 AudioRecordingIntent),
+            // then fall back to .playAndRecord with .mixWithOthers.
+            do {
+                try session.setCategory(.record, mode: .default, options: [])
+                try session.setActive(true)
+            } catch {
+                let firstErr = error as NSError
+                AppLogger.shared.warn("Background .record activation failed [\(firstErr.domain) \(firstErr.code)], trying .playAndRecord+.mixWithOthers")
+                var options: AVAudioSession.CategoryOptions = [.mixWithOthers, .defaultToSpeaker]
+                if !preferBuiltInMic {
+                    options.insert(.allowBluetooth)
+                }
+                try session.setCategory(.playAndRecord, mode: .default, options: options)
+                try session.setActive(true)
+            }
+        }
+
+        let routeName = session.currentRoute.inputs.first?.portName ?? "unknown"
+        let engine = AVAudioEngine()
+        let inputNode = engine.inputNode
+        let inputFormat = inputNode.outputFormat(forBus: 0)
+        guard inputFormat.sampleRate > 0 else {
+            throw NSError(domain: "VoiceController", code: -3, userInfo: [NSLocalizedDescriptionKey: "麦克风输入格式无效"])
+        }
+
+        guard let targetFormat = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: 16000,
+            channels: 1,
+            interleaved: false
+        ), let converter = AVAudioConverter(from: inputFormat, to: targetFormat) else {
+            throw NSError(domain: "VoiceController", code: -4, userInfo: [NSLocalizedDescriptionKey: "无法初始化 16kHz 音频重采样器"])
+        }
+
+        let bufferRef = self.sampleBuffer
+        inputNode.installTap(onBus: 0, bufferSize: 2048, format: inputFormat) { [weak self] pcmBuffer, _ in
+            // Discard immediately when warm standby is idle (zero recording, zero RAM growth)
+            guard bufferRef.isCapturing else { return }
+
+            let ratio = targetFormat.sampleRate / inputFormat.sampleRate
+            let outCapacity = AVAudioFrameCount(Double(pcmBuffer.frameLength) * ratio) + 64
+            guard let converted = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: outCapacity) else {
+                return
+            }
+
+            var error: NSError?
+            var supplied = false
+            converter.convert(to: converted, error: &error) { _, outStatus in
+                if supplied {
+                    outStatus.pointee = .noDataNow
+                    return nil
+                }
+                supplied = true
+                outStatus.pointee = .haveData
+                return pcmBuffer
+            }
+            guard error == nil, let ch = converted.floatChannelData?[0], converted.frameLength > 0 else {
+                return
+            }
+            let count = Int(converted.frameLength)
+            let arr = Array(UnsafeBufferPointer(start: ch, count: count))
+            guard bufferRef.appendIfCapturing(arr) else { return }
+
+            var sumSq: Float = 0
+            for s in arr { sumSq += s * s }
+            let rms = sqrt(sumSq / Float(max(1, count)))
+            Task { @MainActor [weak self] in
+                guard let self, case .recording = self.status else { return }
+                let level = min(1.0, rms * 13.0)
+                self.audioLevel = level
+                self.waveformBars.removeFirst()
+                self.waveformBars.append(max(0.08, level))
+
+                if !self.hasHeardSpeech && self.noiseSampleCount < 4 {
+                    self.noiseSampleCount += 1
+                    self.noiseFloorRMS = min(self.noiseFloorRMS, rms)
+                }
+                let threshold = max(Float(0.011), min(Float(0.032), self.noiseFloorRMS * 2.6))
+                if rms > threshold {
+                    self.hasHeardSpeech = true
+                    self.lastSpeechDate = Date()
+                }
+            }
+        }
+
+        engine.prepare()
+        try engine.start()
+        self.audioEngine = engine
+        AppLogger.shared.info("Audio engine active: mic=\(routeName) (\(Int(inputFormat.sampleRate))Hz -> 16000Hz, fg=\(isForeground))")
     }
 
     func warmUpIfReady() async {
@@ -535,29 +800,10 @@ final class VoiceController: ObservableObject {
         }
 
         do {
-            let session = AVAudioSession.sharedInstance()
-            let options: AVAudioSession.CategoryOptions = preferBuiltInMic
-                ? [.defaultToSpeaker]
-                : [.defaultToSpeaker, .allowBluetooth]
-            try session.setCategory(.playAndRecord, mode: .default, options: options)
-            try session.setActive(true, options: .notifyOthersOnDeactivation)
+            keepAliveSleepTimer?.invalidate()
+            keepAliveSleepTimer = nil
 
-            let routeName = session.currentRoute.inputs.first?.portName ?? "unknown"
-            let engine = AVAudioEngine()
-            let inputNode = engine.inputNode
-            let inputFormat = inputNode.outputFormat(forBus: 0)
-            guard inputFormat.sampleRate > 0 else {
-                throw NSError(domain: "VoiceController", code: -3, userInfo: [NSLocalizedDescriptionKey: "麦克风输入格式无效"])
-            }
-
-            guard let targetFormat = AVAudioFormat(
-                commonFormat: .pcmFormatFloat32,
-                sampleRate: 16000,
-                channels: 1,
-                interleaved: false
-            ), let converter = AVAudioConverter(from: inputFormat, to: targetFormat) else {
-                throw NSError(domain: "VoiceController", code: -4, userInfo: [NSLocalizedDescriptionKey: "无法初始化 16kHz 音频重采样器"])
-            }
+            try ensureAudioEngineRunning()
 
             sampleBuffer.reset()
             hasHeardSpeech = false
@@ -577,66 +823,16 @@ final class VoiceController: ObservableObject {
             isFlushingSegment = false
             pendingSegmentFlushTask = nil
 
-            let bufferRef = self.sampleBuffer
-            inputNode.installTap(onBus: 0, bufferSize: 2048, format: inputFormat) { [weak self] pcmBuffer, _ in
-                let ratio = targetFormat.sampleRate / inputFormat.sampleRate
-                let outCapacity = AVAudioFrameCount(Double(pcmBuffer.frameLength) * ratio) + 64
-                guard let converted = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: outCapacity) else {
-                    return
-                }
-
-                var error: NSError?
-                var supplied = false
-                converter.convert(to: converted, error: &error) { _, outStatus in
-                    if supplied {
-                        outStatus.pointee = .noDataNow
-                        return nil
-                    }
-                    supplied = true
-                    outStatus.pointee = .haveData
-                    return pcmBuffer
-                }
-                guard error == nil, let ch = converted.floatChannelData?[0], converted.frameLength > 0 else {
-                    return
-                }
-                let count = Int(converted.frameLength)
-                let arr = Array(UnsafeBufferPointer(start: ch, count: count))
-                bufferRef.append(arr)
-
-                var sumSq: Float = 0
-                for s in arr { sumSq += s * s }
-                let rms = sqrt(sumSq / Float(max(1, count)))
-                Task { @MainActor [weak self] in
-                    guard let self, case .recording = self.status else { return }
-                    let level = min(1.0, rms * 13.0)
-                    self.audioLevel = level
-                    self.waveformBars.removeFirst()
-                    self.waveformBars.append(max(0.08, level))
-
-                    // Adaptive noise floor calibration over initial ~0.3s before speech
-                    if !self.hasHeardSpeech && self.noiseSampleCount < 4 {
-                        self.noiseSampleCount += 1
-                        self.noiseFloorRMS = min(self.noiseFloorRMS, rms)
-                    }
-                    let threshold = max(Float(0.011), min(Float(0.032), self.noiseFloorRMS * 2.6))
-                    if rms > threshold {
-                        self.hasHeardSpeech = true
-                        self.lastSpeechDate = Date()
-                    }
-                }
-            }
-
-            engine.prepare()
-            try engine.start()
-            self.audioEngine = engine
+            sampleBuffer.setCapturing(true)
             self.recordingStartDate = Date()
             self.recordingSeconds = 0
             self.status = .recording
+            self.isChannelWarm = true
             LocalLoopbackBridge.shared.start()
-            LocalLoopbackBridge.shared.updateState("recording")
+            LocalLoopbackBridge.shared.updateState("recording", warm: true)
 
             triggerHaptic(.start)
-            AppLogger.shared.info("Recording started [\(modelManager.selectedModel.displayName)] mic=\(routeName) (\(Int(inputFormat.sampleRate))Hz -> 16000Hz)")
+            AppLogger.shared.info("Recording started [\(modelManager.selectedModel.displayName)]")
 
             if pendingStartAction == .cancel {
                 pendingStartAction = .none
@@ -679,8 +875,14 @@ final class VoiceController: ObservableObject {
             }
             return true
         } catch {
-            AppLogger.shared.error("Failed to start recording: \(error.localizedDescription)")
-            status = .error("启动录音失败：\(error.localizedDescription)")
+            let nsErr = error as NSError
+            AppLogger.shared.error("Failed to start recording [\(nsErr.domain) \(nsErr.code)]: \(nsErr.localizedDescription)")
+            let isBg = UIApplication.shared.applicationState != .active
+            if isBg {
+                status = .error("iOS 限制后台冷启动开麦（\(nsErr.code)）：请点键盘蓝色「激活离线语音通道」预热一次，之后 10 分钟内即可免跳转直接说")
+            } else {
+                status = .error("启动录音失败：\(nsErr.localizedDescription)")
+            }
             triggerHaptic(.error)
             return false
         }
@@ -758,9 +960,7 @@ final class VoiceController: ObservableObject {
         recordingSessionId = UUID()
         meterTimer?.invalidate()
         meterTimer = nil
-        audioEngine?.inputNode.removeTap(onBus: 0)
-        audioEngine?.stop()
-        audioEngine = nil
+        sampleBuffer.setCapturing(false)
         _ = sampleBuffer.drain()
         streamedSegments = []
         streamedRawSegments = []
@@ -770,9 +970,14 @@ final class VoiceController: ObservableObject {
         audioLevel = 0
         silenceProgress = 0
         waveformBars = Array(repeating: 0.08, count: 24)
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         status = .idle
-        LocalLoopbackBridge.shared.updateState("idle")
+        if keepAliveEnabled && (audioEngine?.isRunning ?? false) {
+            isChannelWarm = true
+            scheduleKeepAliveSleep()
+            LocalLoopbackBridge.shared.updateState("standby", warm: true)
+        } else {
+            stopKeepAliveSession()
+        }
         triggerHaptic(.cancel)
         showToast("已取消录音")
         AppLogger.shared.info("Recording cancelled by user")
@@ -795,7 +1000,9 @@ final class VoiceController: ObservableObject {
             }
         }
         defer {
-            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            if !keepAliveEnabled {
+                stopKeepAliveSession()
+            }
             if bgTaskID != .invalid {
                 UIApplication.shared.endBackgroundTask(bgTaskID)
             }
@@ -804,9 +1011,14 @@ final class VoiceController: ObservableObject {
         meterTimer?.invalidate()
         meterTimer = nil
 
-        audioEngine?.inputNode.removeTap(onBus: 0)
-        audioEngine?.stop()
-        audioEngine = nil
+        // Stop capturing samples immediately; keep audioEngine warm in standby when keepAliveEnabled
+        sampleBuffer.setCapturing(false)
+        if !keepAliveEnabled {
+            audioEngine?.inputNode.removeTap(onBus: 0)
+            audioEngine?.stop()
+            audioEngine = nil
+            isChannelWarm = false
+        }
 
         let rawSamples = sampleBuffer.drain()
         audioLevel = 0
@@ -821,7 +1033,7 @@ final class VoiceController: ObservableObject {
         let activeModel = modelManager.selectedModel
 
         status = .transcribing
-        LocalLoopbackBridge.shared.updateState("transcribing")
+        LocalLoopbackBridge.shared.updateState("transcribing", warm: keepAliveEnabled && (audioEngine?.isRunning ?? false))
 
         // Wait for any in-flight live segment flush to finish in strict order
         if let flushTask = pendingSegmentFlushTask {
@@ -829,10 +1041,15 @@ final class VoiceController: ObservableObject {
             pendingSegmentFlushTask = nil
         }
 
+        let nextIdleState = (keepAliveEnabled && (audioEngine?.isRunning ?? false)) ? "standby" : "idle"
+        let nextWarmFlag = (nextIdleState == "standby")
+
         if !hasValidTail && streamedSegments.isEmpty {
             AppLogger.shared.warn("Ignored short/silent recording (\(String(format: "%.2f", tailDuration))s)")
             status = .idle
-            LocalLoopbackBridge.shared.updateState("idle")
+            isChannelWarm = nextWarmFlag
+            if nextWarmFlag { scheduleKeepAliveSleep() }
+            LocalLoopbackBridge.shared.updateState(nextIdleState, warm: nextWarmFlag)
             showToast(tailDuration < 0.25 ? "录音时间太短" : "未检测到声音")
             return ""
         }
@@ -911,10 +1128,12 @@ final class VoiceController: ObservableObject {
                 if !tailFinalText.isEmpty {
                     bridgeId = LocalLoopbackBridge.shared.publishResult(
                         text: tailFinalText,
-                        model: activeModel.displayName
+                        model: activeModel.displayName,
+                        keepState: nextIdleState,
+                        warm: nextWarmFlag
                     )
                 } else {
-                    LocalLoopbackBridge.shared.updateState("idle")
+                    LocalLoopbackBridge.shared.updateState(nextIdleState, warm: nextWarmFlag)
                 }
 
                 if autoCopyToClipboard || isBackgroundFlow {
@@ -930,6 +1149,8 @@ final class VoiceController: ObservableObject {
 
                 triggerHaptic(.success)
                 status = .idle
+                isChannelWarm = nextWarmFlag
+                if nextWarmFlag { scheduleKeepAliveSleep() }
 
                 if isBackgroundFlow && !bridgeId.isEmpty {
                     for _ in 0..<25 {
@@ -943,13 +1164,17 @@ final class VoiceController: ObservableObject {
             } else {
                 showToast("未识别到有效语音")
                 status = .idle
-                LocalLoopbackBridge.shared.updateState("idle")
+                isChannelWarm = nextWarmFlag
+                if nextWarmFlag { scheduleKeepAliveSleep() }
+                LocalLoopbackBridge.shared.updateState(nextIdleState, warm: nextWarmFlag)
                 return ""
             }
         } catch {
             AppLogger.shared.error("Transcription failed: \(error.localizedDescription)")
             status = .error("识别失败：\(error.localizedDescription)")
-            LocalLoopbackBridge.shared.updateState("idle")
+            isChannelWarm = nextWarmFlag
+            if nextWarmFlag { scheduleKeepAliveSleep() }
+            LocalLoopbackBridge.shared.updateState(nextIdleState, warm: nextWarmFlag)
             triggerHaptic(.error)
             return ""
         }
