@@ -35,6 +35,7 @@ struct QuickReturnApp: Identifiable {
 
     static let candidates: [QuickReturnApp] = [
         QuickReturnApp(id: "weixin", title: "微信", scheme: "weixin", icon: "message.fill"),
+        QuickReturnApp(id: "xhs", title: "小红书", scheme: "xhsdiscover", icon: "flame.fill"),
         QuickReturnApp(id: "feishu", title: "飞书", scheme: "feishu", icon: "paperplane.fill"),
         QuickReturnApp(id: "lark", title: "Lark", scheme: "lark", icon: "paperplane.fill"),
         QuickReturnApp(id: "notes", title: "备忘录", scheme: "mobilenotes", icon: "note.text"),
@@ -328,6 +329,9 @@ final class VoiceController: ObservableObject {
             }
         }
     }
+    @Published var autoReturnAfterWarmup: Bool = true {
+        didSet { UserDefaults.standard.set(autoReturnAfterWarmup, forKey: "lv_auto_return") }
+    }
     @Published var backgroundNotificationsEnabled: Bool = false {
         didSet {
             UserDefaults.standard.set(backgroundNotificationsEnabled, forKey: "lv_bg_notify")
@@ -380,6 +384,7 @@ final class VoiceController: ObservableObject {
             let mins = ud.integer(forKey: "lv_keep_alive_minutes")
             if [0, 10, 30, 60].contains(mins) { keepAliveMinutes = mins }
         }
+        if ud.object(forKey: "lv_auto_return") != nil { autoReturnAfterWarmup = ud.bool(forKey: "lv_auto_return") }
         if ud.object(forKey: "lv_bg_notify") != nil { backgroundNotificationsEnabled = ud.bool(forKey: "lv_bg_notify") }
         let savedTimeout = ud.double(forKey: "lv_silence_timeout")
         if savedTimeout >= 0.8 && savedTimeout <= 4.0 {
@@ -499,8 +504,10 @@ final class VoiceController: ObservableObject {
     }
 
     /// Activates foreground AVAudioSession keep-alive so the keyboard extension and Action Button
-    /// can record in the background with ZERO app switching for the next 10 minutes.
-    func activateWarmChannel() async {
+    /// can record in the background with ZERO app switching.
+    /// When launched via keyboard URL scheme (`localvoice://warmup?from=<bundleId>`), automatically
+    /// bounces right back to the caller app (WeChat / Xiaohongshu / Feishu / Notes / etc.).
+    func activateWarmChannel(returnToBundleId: String? = nil) async {
         guard modelManager.isModelInstalled else {
             status = .error("请先下载 \(modelManager.selectedModel.displayName)")
             return
@@ -510,12 +517,22 @@ final class VoiceController: ObservableObject {
             status = .error("未获得麦克风权限，请在系统设置中开启")
             return
         }
+
+        // Wait briefly for the foreground transition to finish (.inactive -> .active) so iOS
+        // activates .playAndRecord cleanly without locking Control Center volume at 100%.
+        for _ in 0..<10 {
+            if UIApplication.shared.applicationState == .active {
+                break
+            }
+            try? await Task.sleep(nanoseconds: 30_000_000)
+        }
+
         let loadSpec = currentLoadSpec()
         pendingModelLoadTask = Task {
             try await self.runner.load(spec: loadSpec)
         }
         do {
-            try ensureAudioEngineRunning()
+            try ensureAudioEngineRunning(preferPlayAndRecord: true)
             sampleBuffer.setCapturing(false)
             sampleBuffer.reset()
             isChannelWarm = true
@@ -525,12 +542,54 @@ final class VoiceController: ObservableObject {
             triggerHaptic(.success)
             showToast("语音通道已就绪，点左上角 ◀ 或右划小白条返回")
             let desc = keepAliveMinutes == 0 ? "manual sleep" : "auto-sleep in \(keepAliveMinutes)m"
-            AppLogger.shared.info("Warm background audio channel activated (\(desc))")
+            AppLogger.shared.info("Warm background audio channel activated (\(desc), from=\(returnToBundleId ?? "manual"))")
+
+            if autoReturnAfterWarmup, let bundleId = returnToBundleId, !bundleId.isEmpty {
+                if let returnURL = Self.returnURL(forBundleId: bundleId) {
+                    AppLogger.shared.info("Auto-returning to \(bundleId) via \(returnURL.absoluteString)")
+                    // Give iOS ~220ms to settle the foreground .playAndRecord audio session before backgrounding
+                    try? await Task.sleep(nanoseconds: 220_000_000)
+                    await UIApplication.shared.open(returnURL)
+                } else {
+                    AppLogger.shared.info("No return URL scheme mapped for bundleId=\(bundleId)")
+                }
+            }
         } catch {
             let nsErr = error as NSError
             AppLogger.shared.error("Warm channel activation failed [\(nsErr.domain) \(nsErr.code)]: \(nsErr.localizedDescription)")
             status = .error("激活语音通道失败：\(nsErr.localizedDescription)")
         }
+    }
+
+    private static func returnURL(forBundleId rawBundleId: String) -> URL? {
+        let bid = rawBundleId.lowercased()
+        let map: [String: [String]] = [
+            "com.tencent.xin": ["weixin://"],
+            "com.xingin.discover": ["xhsdiscover://"],
+            "com.ss.iphone.lark": ["feishu://", "lark://"],
+            "com.bytedance.ee.lark": ["lark://", "feishu://"],
+            "com.apple.mobilenotes": ["mobilenotes://"],
+            "com.apple.mobilesms": ["sms://"],
+            "com.tencent.mqq": ["mqq://"],
+            "com.laiwang.dingtalk": ["dingtalk://"],
+            "com.zhihu.ios": ["zhihu://"],
+            "com.larus.nova": ["doubao://"],
+            "com.anthropic.claude": ["claude://"],
+            "com.openai.chat": ["chatgpt://"],
+            "ph.telegra.telegraph": ["tg://"],
+            "notion.id": ["notion://"],
+            "md.obsidian": ["obsidian://"],
+            "com.atebits.tweetie2": ["twitter://"],
+            "com.tencent.ww": ["wxwork://"],
+        ]
+        guard let candidates = map[bid] else { return nil }
+        for str in candidates {
+            if let url = URL(string: str), UIApplication.shared.canOpenURL(url) {
+                return url
+            }
+        }
+        // Fallback: try first candidate even if not listed in LSApplicationQueriesSchemes
+        return candidates.first.flatMap(URL.init(string:))
     }
 
     func stopKeepAliveSession() {
@@ -565,7 +624,7 @@ final class VoiceController: ObservableObject {
         }
     }
 
-    private func ensureAudioEngineRunning() throws {
+    private func ensureAudioEngineRunning(preferPlayAndRecord: Bool = false) throws {
         if let existing = audioEngine, existing.isRunning {
             return
         }
@@ -577,9 +636,11 @@ final class VoiceController: ObservableObject {
         }
 
         let session = AVAudioSession.sharedInstance()
-        let isForeground = UIApplication.shared.applicationState == .active
+        // Treat both .active and .inactive (URL launch transition) as foreground so we ALWAYS use
+        // .playAndRecord + .mixWithOthers and NEVER trigger iOS's .record Control Center volume lock.
+        let usePlayAndRecord = preferPlayAndRecord || (UIApplication.shared.applicationState != .background)
 
-        if isForeground {
+        if usePlayAndRecord {
             var options: AVAudioSession.CategoryOptions = [.mixWithOthers, .defaultToSpeaker]
             if !preferBuiltInMic {
                 options.insert(.allowBluetooth)
@@ -587,19 +648,18 @@ final class VoiceController: ObservableObject {
             try session.setCategory(.playAndRecord, mode: .default, options: options)
             try session.setActive(true)
         } else {
-            // Background cold activation: try pure .record first (highest success rate under iOS 18 AudioRecordingIntent),
-            // then fall back to .playAndRecord with .mixWithOthers.
+            // Pure background cold activation (Action Button AudioRecordingIntent)
             do {
-                try session.setCategory(.record, mode: .default, options: [])
-                try session.setActive(true)
-            } catch {
-                let firstErr = error as NSError
-                AppLogger.shared.warn("Background .record activation failed [\(firstErr.domain) \(firstErr.code)], trying .playAndRecord+.mixWithOthers")
                 var options: AVAudioSession.CategoryOptions = [.mixWithOthers, .defaultToSpeaker]
                 if !preferBuiltInMic {
                     options.insert(.allowBluetooth)
                 }
                 try session.setCategory(.playAndRecord, mode: .default, options: options)
+                try session.setActive(true)
+            } catch {
+                let firstErr = error as NSError
+                AppLogger.shared.warn("Background .playAndRecord failed [\(firstErr.domain) \(firstErr.code)], falling back to .record")
+                try session.setCategory(.record, mode: .default, options: [])
                 try session.setActive(true)
             }
         }
@@ -675,7 +735,7 @@ final class VoiceController: ObservableObject {
         engine.prepare()
         try engine.start()
         self.audioEngine = engine
-        AppLogger.shared.info("Audio engine active: mic=\(routeName) (\(Int(inputFormat.sampleRate))Hz -> 16000Hz, fg=\(isForeground))")
+        AppLogger.shared.info("Audio engine active: mic=\(routeName) (\(Int(inputFormat.sampleRate))Hz -> 16000Hz, playAndRecord=\(usePlayAndRecord))")
     }
 
     func warmUpIfReady() async {

@@ -21,6 +21,7 @@ struct LogsView: View {
                             Text("60 分钟").tag(60)
                             Text("不自动休眠（手动点休眠）").tag(0)
                         }
+                        Toggle("激活通道后自动跳回原 App", isOn: $controller.autoReturnAfterWarmup)
                     }
                     Toggle("强制使用 iPhone 内置麦", isOn: $controller.preferBuiltInMic)
                     Toggle("后台完成时发送通知横幅", isOn: $controller.backgroundNotificationsEnabled)

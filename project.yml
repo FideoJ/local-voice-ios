@@ -27,8 +27,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: io.github.fideoj.localvoice
         PRODUCT_NAME: LocalVoice
-        MARKETING_VERSION: "0.5.4"
-        CURRENT_PROJECT_VERSION: "11"
+        MARKETING_VERSION: "0.5.5"
+        CURRENT_PROJECT_VERSION: "12"
         SWIFT_VERSION: "5.9"
         SWIFT_STRICT_CONCURRENCY: minimal
         TARGETED_DEVICE_FAMILY: "1"
@@ -56,9 +56,21 @@ targets:
           NSAllowsLocalNetworking: true
         LSApplicationQueriesSchemes:
           - weixin
+          - xhsdiscover
           - lark
           - feishu
           - mobilenotes
+          - sms
+          - mqq
+          - dingtalk
+          - zhihu
+          - doubao
+          - claude
+          - chatgpt
+          - tg
+          - notion
+          - obsidian
+          - wxwork
         NSMicrophoneUsageDescription: "LocalVoice 需要麦克风权限用于本地离线语音转文字，所有音频仅在设备端处理，不会上传。"
         CFBundleURLTypes:
           - CFBundleURLName: io.github.fideoj.localvoice
@@ -75,8 +87,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: io.github.fideoj.localvoice.keyboard
         PRODUCT_NAME: LocalVoiceKeyboard
-        MARKETING_VERSION: "0.5.4"
-        CURRENT_PROJECT_VERSION: "11"
+        MARKETING_VERSION: "0.5.5"
+        CURRENT_PROJECT_VERSION: "12"
         SWIFT_VERSION: "5.9"
         SWIFT_STRICT_CONCURRENCY: minimal
         TARGETED_DEVICE_FAMILY: "1"

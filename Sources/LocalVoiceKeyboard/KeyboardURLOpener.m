@@ -26,9 +26,6 @@ BOOL LVKeyboardOpenURL(UIResponder *responder, NSURL *url, void (^ _Nullable com
     UIResponder *foundApp = nil;
     UIResponder *foundScene = nil;
 
-    // Walk the full responder chain first: UIWindowScene sits BEFORE UIApplication and shares the
-    // same selector `openURL:options:completionHandler:`, but expects UISceneOpenExternalURLOptions
-    // instead of NSDictionary (passing @{} to UIWindowScene crashes with unrecognized selector).
     UIResponder *cur = responder;
     while (cur != nil) {
         if (appClass && [cur isKindOfClass:appClass]) {
@@ -57,7 +54,6 @@ BOOL LVKeyboardOpenURL(UIResponder *responder, NSURL *url, void (^ _Nullable com
             }
         }
         if (foundScene && [foundScene respondsToSelector:modernSel]) {
-            // Pass nil (valid nullable UISceneOpenExternalURLOptions), NEVER @{}
             [(id<LVSceneURLOpening>)foundScene openURL:url options:nil completionHandler:completion];
             return YES;
         }
@@ -68,4 +64,27 @@ BOOL LVKeyboardOpenURL(UIResponder *responder, NSURL *url, void (^ _Nullable com
 
     if (completion) { completion(NO); }
     return NO;
+}
+
+NSString * _Nullable LVKeyboardHostBundleIdentifier(UIViewController *vc) {
+    if (!vc) { return nil; }
+    @try {
+        UIViewController *parent = vc.parentViewController;
+        SEL sel = NSSelectorFromString(@"_hostBundleIdentifier");
+        if (parent && [parent respondsToSelector:sel]) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
+            id val = [parent performSelector:sel];
+#pragma clang diagnostic pop
+            if ([val isKindOfClass:[NSString class]]) {
+                NSString *str = (NSString *)val;
+                if (str.length > 0 && ![str isEqualToString:@"<null>"]) {
+                    return str;
+                }
+            }
+        }
+    } @catch (NSException *exception) {
+        return nil;
+    }
+    return nil;
 }

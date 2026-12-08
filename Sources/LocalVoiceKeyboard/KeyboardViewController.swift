@@ -363,9 +363,19 @@ final class KeyboardViewController: UIInputViewController {
         task.resume()
     }
 
+    private func makeWarmupURL() -> URL? {
+        var comps = URLComponents()
+        comps.scheme = "localvoice"
+        comps.host = "warmup"
+        if let hostBundle = LVKeyboardHostBundleIdentifier(self), !hostBundle.isEmpty {
+            comps.queryItems = [URLQueryItem(name: "from", value: hostBundle)]
+        }
+        return comps.url
+    }
+
     private func sendBridgeCommand(_ path: String, fallbackToWakeApp: Bool) {
         guard hasFullAccess, let url = URL(string: "\(Self.baseURL)\(path)") else {
-            if fallbackToWakeApp, let wake = URL(string: "localvoice://warmup") {
+            if fallbackToWakeApp, let wake = makeWarmupURL() {
                 openHostURL(wake)
             }
             return
@@ -381,10 +391,10 @@ final class KeyboardViewController: UIInputViewController {
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
                             self?.pollBridge(autoInsertIfFresh: true, force: true)
                         }
-                    } else if fallbackToWakeApp, let wake = URL(string: "localvoice://warmup") {
+                    } else if fallbackToWakeApp, let wake = self.makeWarmupURL() {
                         self.openHostURL(wake)
                     }
-                } else if error != nil, fallbackToWakeApp, let wake = URL(string: "localvoice://warmup") {
+                } else if error != nil, fallbackToWakeApp, let wake = self.makeWarmupURL() {
                     self.openHostURL(wake)
                 }
             }
@@ -489,8 +499,8 @@ final class KeyboardViewController: UIInputViewController {
             setStatus(dot: .systemOrange, text: lastBridgeState == "recording" ? "正在结束并识别…" : "正在开启离线录音…", textColor: .systemOrange)
             sendBridgeCommand("/toggle", fallbackToWakeApp: true)
         } else {
-            setStatus(dot: .systemBlue, text: "正在唤起 LocalVoice 激活通道…", textColor: .systemBlue)
-            if let wake = URL(string: "localvoice://warmup") {
+            setStatus(dot: .systemBlue, text: "正在激活通道并自动返回…", textColor: .systemBlue)
+            if let wake = makeWarmupURL() {
                 let opened = openHostURL(wake)
                 if !opened {
                     setStatus(dot: .systemOrange, text: "请手动切到 LocalVoice 点「预热键盘通道」", textColor: .systemOrange)

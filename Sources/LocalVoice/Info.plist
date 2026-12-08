@@ -34,9 +34,21 @@
 	<key>LSApplicationQueriesSchemes</key>
 	<array>
 		<string>weixin</string>
+		<string>xhsdiscover</string>
 		<string>lark</string>
 		<string>feishu</string>
 		<string>mobilenotes</string>
+		<string>sms</string>
+		<string>mqq</string>
+		<string>dingtalk</string>
+		<string>zhihu</string>
+		<string>doubao</string>
+		<string>claude</string>
+		<string>chatgpt</string>
+		<string>tg</string>
+		<string>notion</string>
+		<string>obsidian</string>
+		<string>wxwork</string>
 	</array>
 	<key>NSAppTransportSecurity</key>
 	<dict>
