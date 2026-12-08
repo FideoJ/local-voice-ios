@@ -12,7 +12,7 @@ private struct BridgePayload: Decodable {
 
 /// Ultra-lightweight UIKit Keyboard Extension (<10 MB RAM, zero ML model in extension).
 /// Clean native-style layout: compact status pill, quick punctuation row,
-/// large thumb-friendly voice bar, and bottom control bar.
+/// large thumb-friendly voice bar, and bottom control bar with fallback re-insert button.
 final class KeyboardViewController: UIInputViewController {
     private static let resultReadyNotification = "io.github.fideoj.localvoice.resultReady"
     private static let stateChangedNotification = "io.github.fideoj.localvoice.stateChanged"
@@ -24,6 +24,7 @@ final class KeyboardViewController: UIInputViewController {
     private let sleepButton = UIButton(type: .system)
     private let mainActionButton = UIButton(type: .system)
     private let globeButton = UIButton(type: .system)
+    private let insertLastButton = UIButton(type: .system)
     private let undoButton = UIButton(type: .system)
     private let backspaceButton = UIButton(type: .system)
     private let returnButton = UIButton(type: .system)
@@ -32,16 +33,21 @@ final class KeyboardViewController: UIInputViewController {
     private let mediumHaptic = UIImpactFeedbackGenerator(style: .medium)
 
     private var lastInsertedText: String = ""
+    private var cachedRemoteText: String = ""
     private var backspaceTimer: Timer?
     private var statusPollTimer: Timer?
     private var lastBridgeState: String = "offline"
     private var isBridgeWarm: Bool = false
+    private var isKeyboardVisible: Bool = false
+    private var keyboardAppearDate: Date = .distantPast
     private var hasRegisteredDarwin = false
+    private var isPollInFlight = false
+    private var currentPollInterval: TimeInterval = 0
 
     private lazy var urlSession: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
-        cfg.timeoutIntervalForRequest = 0.8
-        cfg.timeoutIntervalForResource = 1.2
+        cfg.timeoutIntervalForRequest = 2.0
+        cfg.timeoutIntervalForResource = 2.5
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         return URLSession(configuration: cfg)
     }()
@@ -56,21 +62,29 @@ final class KeyboardViewController: UIInputViewController {
         super.viewDidLoad()
         buildUI()
         registerDarwinObservers()
-        pollBridge(autoInsertIfFresh: true)
     }
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
+        isKeyboardVisible = true
+        keyboardAppearDate = Date()
         lightHaptic.prepare()
         mediumHaptic.prepare()
-        pollBridge(autoInsertIfFresh: true)
-        startLightPolling()
+        // Fetch status right away, then allow auto-insert after 250ms once host text field finishes focus handshake
+        pollBridge(autoInsertIfFresh: false)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+            guard let self, self.isKeyboardVisible else { return }
+            self.pollBridge(autoInsertIfFresh: true)
+        }
+        ensurePolling(interval: 2.5)
     }
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
+        isKeyboardVisible = false
         statusPollTimer?.invalidate()
         statusPollTimer = nil
+        currentPollInterval = 0
         backspaceTimer?.invalidate()
         backspaceTimer = nil
     }
@@ -160,7 +174,7 @@ final class KeyboardViewController: UIInputViewController {
         mainActionButton.addTarget(self, action: #selector(handleMainActionTap), for: .touchUpInside)
         root.addArrangedSubview(mainActionButton)
 
-        // 4. Bottom system row: Globe | Undo | Backspace | Return
+        // 4. Bottom system row: Globe | Insert (fallback) | Undo | Backspace | Return
         let bottomRow = UIStackView()
         bottomRow.axis = .horizontal
         bottomRow.spacing = 6
@@ -168,12 +182,22 @@ final class KeyboardViewController: UIInputViewController {
 
         configureButton(
             globeButton,
-            title: "切回输入法",
+            title: "切回",
             systemImage: "globe",
             bg: .tertiarySystemFill,
             fg: .label
         )
         globeButton.addTarget(self, action: #selector(handleSwitchKeyboard(_:for:)), for: .allTouchEvents)
+
+        configureButton(
+            insertLastButton,
+            title: "插入",
+            systemImage: "text.insert",
+            bg: .secondarySystemBackground,
+            fg: .label
+        )
+        insertLastButton.widthAnchor.constraint(equalToConstant: 70).isActive = true
+        insertLastButton.addTarget(self, action: #selector(handleInsertLastTap), for: .touchUpInside)
 
         configureButton(
             undoButton,
@@ -182,7 +206,7 @@ final class KeyboardViewController: UIInputViewController {
             bg: .tertiarySystemFill,
             fg: .label
         )
-        undoButton.widthAnchor.constraint(equalToConstant: 78).isActive = true
+        undoButton.widthAnchor.constraint(equalToConstant: 68).isActive = true
         undoButton.isEnabled = false
         undoButton.addTarget(self, action: #selector(handleUndoTap), for: .touchUpInside)
 
@@ -193,7 +217,7 @@ final class KeyboardViewController: UIInputViewController {
             bg: .tertiarySystemFill,
             fg: .label
         )
-        backspaceButton.widthAnchor.constraint(equalToConstant: 66).isActive = true
+        backspaceButton.widthAnchor.constraint(equalToConstant: 54).isActive = true
         backspaceButton.addTarget(self, action: #selector(handleBackspaceDown), for: .touchDown)
         backspaceButton.addTarget(self, action: #selector(handleBackspaceUp), for: [.touchUpInside, .touchUpOutside, .touchCancel])
 
@@ -204,10 +228,11 @@ final class KeyboardViewController: UIInputViewController {
             bg: .tertiarySystemFill,
             fg: .label
         )
-        returnButton.widthAnchor.constraint(equalToConstant: 78).isActive = true
+        returnButton.widthAnchor.constraint(equalToConstant: 68).isActive = true
         returnButton.addTarget(self, action: #selector(handleReturnTap), for: .touchUpInside)
 
         bottomRow.addArrangedSubview(globeButton)
+        bottomRow.addArrangedSubview(insertLastButton)
         bottomRow.addArrangedSubview(undoButton)
         bottomRow.addArrangedSubview(backspaceButton)
         bottomRow.addArrangedSubview(returnButton)
@@ -229,12 +254,12 @@ final class KeyboardViewController: UIInputViewController {
         config.baseBackgroundColor = bg
         config.baseForegroundColor = fg
         config.cornerStyle = .medium
-        config.image = UIImage(systemName: systemImage)
-        config.imagePadding = title.isEmpty ? 0 : 4
-        config.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 8, bottom: 6, trailing: 8)
+        config.image = UIImage(systemName: systemImage, withConfiguration: UIImage.SymbolConfiguration(pointSize: 12, weight: .semibold))
+        config.imagePadding = title.isEmpty ? 0 : 3
+        config.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 6, bottom: 6, trailing: 6)
         if !title.isEmpty {
             var attr = AttributedString(title)
-            attr.font = .systemFont(ofSize: 13, weight: .semibold)
+            attr.font = .systemFont(ofSize: 12.5, weight: .semibold)
             config.attributedTitle = attr
         }
         b.configuration = config
@@ -300,30 +325,37 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func handleDarwinEvent(_ name: String) {
+        guard isKeyboardVisible else { return }
         if name == Self.resultReadyNotification {
-            pollBridge(autoInsertIfFresh: true)
+            pollBridge(autoInsertIfFresh: true, force: true)
         } else {
-            pollBridge(autoInsertIfFresh: false)
+            pollBridge(autoInsertIfFresh: false, force: true)
         }
     }
 
-    private func startLightPolling() {
+    private func ensurePolling(interval: TimeInterval) {
+        guard isKeyboardVisible else { return }
+        if abs(currentPollInterval - interval) < 0.05 && statusPollTimer != nil {
+            return
+        }
+        currentPollInterval = interval
         statusPollTimer?.invalidate()
-        statusPollTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+        statusPollTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
             self?.pollBridge(autoInsertIfFresh: true)
         }
     }
 
-    private func pollBridge(autoInsertIfFresh: Bool) {
+    private func pollBridge(autoInsertIfFresh: Bool, force: Bool = false) {
         guard hasFullAccess, let url = URL(string: "\(Self.baseURL)/latest") else { return }
+        if isPollInFlight && !force { return }
+        isPollInFlight = true
         let task = urlSession.dataTask(with: url) { [weak self] data, _, error in
-            guard let self else { return }
-            if let data, let payload = try? JSONDecoder().decode(BridgePayload.self, from: data) {
-                DispatchQueue.main.async {
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.isPollInFlight = false
+                if let data, let payload = try? JSONDecoder().decode(BridgePayload.self, from: data) {
                     self.applyBridgePayload(payload, autoInsertIfFresh: autoInsertIfFresh)
-                }
-            } else if error != nil {
-                DispatchQueue.main.async {
+                } else if error != nil {
                     self.applyOfflineState()
                 }
             }
@@ -339,13 +371,15 @@ final class KeyboardViewController: UIInputViewController {
             return
         }
         let task = urlSession.dataTask(with: url) { [weak self] data, _, error in
-            guard let self else { return }
             DispatchQueue.main.async {
+                guard let self else { return }
                 if let data, let payload = try? JSONDecoder().decode(BridgePayload.self, from: data) {
                     if (payload.warm ?? false) || payload.state == "recording" || payload.state == "standby" {
                         self.applyBridgePayload(payload, autoInsertIfFresh: false)
+                        // Poll faster while recording/transcribing so result lands immediately
+                        self.ensurePolling(interval: 0.35)
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
-                            self?.pollBridge(autoInsertIfFresh: true)
+                            self?.pollBridge(autoInsertIfFresh: true, force: true)
                         }
                     } else if fallbackToWakeApp, let wake = URL(string: "localvoice://warmup") {
                         self.openHostURL(wake)
@@ -362,6 +396,7 @@ final class KeyboardViewController: UIInputViewController {
         lastBridgeState = "offline"
         isBridgeWarm = false
         sleepButton.isHidden = true
+        ensurePolling(interval: 3.0)
         setMainButton(title: "激活离线语音通道", subtitle: "首次需跳转 1 秒，之后免跳转直接说", image: "bolt.fill", bg: .systemBlue)
         setStatus(dot: .systemGray3, text: "语音通道未激活", textColor: .secondaryLabel)
     }
@@ -371,13 +406,25 @@ final class KeyboardViewController: UIInputViewController {
         isBridgeWarm = (payload.warm ?? false) || payload.state == "recording" || payload.state == "standby"
         sleepButton.isHidden = !isBridgeWarm
 
+        if !payload.text.isEmpty {
+            cachedRemoteText = payload.text
+        }
+
+        // Adaptive polling: fast (0.35s) while recording/transcribing, low-power (2.5s) when idle (Darwin notifies instantly)
+        if payload.state == "recording" || payload.state == "transcribing" {
+            ensurePolling(interval: 0.35)
+        } else {
+            ensurePolling(interval: 2.5)
+        }
+
         var justInserted = false
-        if autoInsertIfFresh && !payload.id.isEmpty && !payload.text.isEmpty {
+        let focusReady = Date().timeIntervalSince(keyboardAppearDate) >= 0.20
+        if isKeyboardVisible && focusReady && autoInsertIfFresh && !payload.id.isEmpty && !payload.text.isEmpty {
             let lastId = UserDefaults.standard.string(forKey: Self.lastInsertedKey) ?? ""
             let age = Date().timeIntervalSince1970 - payload.ts
-            if payload.id != lastId && age < 25.0 {
+            if payload.id != lastId && age < 120.0 {
                 UserDefaults.standard.set(payload.id, forKey: Self.lastInsertedKey)
-                insertTextAndRemember(payload.text)
+                insertTextReliably(payload.text)
                 justInserted = true
             }
         }
@@ -404,6 +451,25 @@ final class KeyboardViewController: UIInputViewController {
             } else {
                 setMainButton(title: "激活离线语音通道", subtitle: "首次需跳转 1 秒，之后免跳转直接说", image: "bolt.fill", bg: .systemBlue)
                 setStatus(dot: .systemGray3, text: justInserted ? "已自动上屏" : "语音通道休眠中", textColor: justInserted ? .systemGreen : .secondaryLabel)
+            }
+        }
+    }
+
+    /// Inserts text and verifies via documentContextBeforeInput in case WeChat dropped an early-focus insert.
+    private func insertTextReliably(_ text: String) {
+        guard !text.isEmpty else { return }
+        let before = textDocumentProxy.documentContextBeforeInput
+        textDocumentProxy.insertText(text)
+        lastInsertedText = text
+        undoButton.isEnabled = true
+
+        // Verify after 150ms if host supports context readback; retry once only if untouched
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+            guard let self, self.isKeyboardVisible else { return }
+            guard let after = self.textDocumentProxy.documentContextBeforeInput else { return }
+            let tailCheck = String(text.suffix(min(6, text.count)))
+            if after == before && !after.hasSuffix(tailCheck) {
+                self.textDocumentProxy.insertText(text)
             }
         }
     }
@@ -437,6 +503,22 @@ final class KeyboardViewController: UIInputViewController {
         lightHaptic.impactOccurred()
         sendBridgeCommand("/sleep", fallbackToWakeApp: false)
         setStatus(dot: .systemGray3, text: "已休眠离线语音通道", textColor: .secondaryLabel)
+    }
+
+    @objc private func handleInsertLastTap() {
+        lightHaptic.impactOccurred()
+        if !cachedRemoteText.isEmpty {
+            insertTextAndRemember(cachedRemoteText)
+            setStatus(dot: .systemGreen, text: "已插入最近识别文本", textColor: .systemGreen)
+            return
+        }
+        if hasFullAccess, let clip = UIPasteboard.general.string, !clip.isEmpty {
+            insertTextAndRemember(clip)
+            setStatus(dot: .systemGreen, text: "已从剪贴板插入", textColor: .systemGreen)
+        } else {
+            pollBridge(autoInsertIfFresh: true, force: true)
+            setStatus(dot: .systemGray3, text: "暂无可插入文本", textColor: .secondaryLabel)
+        }
     }
 
     @objc private func handleUndoTap() {

@@ -622,7 +622,7 @@ final class VoiceController: ObservableObject {
         }
 
         let bufferRef = self.sampleBuffer
-        inputNode.installTap(onBus: 0, bufferSize: 2048, format: inputFormat) { [weak self] pcmBuffer, _ in
+        inputNode.installTap(onBus: 0, bufferSize: 4096, format: inputFormat) { [weak self] pcmBuffer, _ in
             // Discard immediately when warm standby is idle (zero recording, zero RAM growth)
             guard bufferRef.isCapturing else { return }
 
