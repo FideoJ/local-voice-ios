@@ -73,6 +73,12 @@ struct ContentView: View {
                     .environmentObject(modelManager)
             }
         }
+        .overlay {
+            if controller.showWarmupOverlay {
+                WarmupGlassOverlay(isPresented: $controller.showWarmupOverlay)
+            }
+        }
+        .animation(.spring(response: 0.32, dampingFraction: 0.86), value: controller.showWarmupOverlay)
     }
 
     private var modelPickerRow: some View {

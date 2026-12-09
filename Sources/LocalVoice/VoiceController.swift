@@ -282,6 +282,7 @@ final class VoiceController: ObservableObject {
     @Published var history: [TranscriptEntry] = []
     @Published var toastMessage: String?
     @Published var isChannelWarm: Bool = false
+    @Published var showWarmupOverlay: Bool = false
 
     @Published var autoCopyToClipboard: Bool = true {
         didSet { UserDefaults.standard.set(autoCopyToClipboard, forKey: "lv_auto_copy") }
@@ -540,7 +541,7 @@ final class VoiceController: ObservableObject {
             LocalLoopbackBridge.shared.start()
             LocalLoopbackBridge.shared.updateState("standby", warm: true)
             triggerHaptic(.success)
-            showToast("语音通道已就绪，点左上角 ◀ 或右划小白条返回")
+            showWarmupOverlay = true
             let desc = keepAliveMinutes == 0 ? "manual sleep" : "auto-sleep in \(keepAliveMinutes)m"
             AppLogger.shared.info("Warm background audio channel activated (\(desc), from=\(returnToBundleId ?? "manual"))")
 
@@ -604,6 +605,7 @@ final class VoiceController: ObservableObject {
         }
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         isChannelWarm = false
+        showWarmupOverlay = false
         LocalLoopbackBridge.shared.updateState("idle", warm: false)
         AppLogger.shared.info("Background audio channel put to sleep")
     }
@@ -954,7 +956,7 @@ final class VoiceController: ObservableObject {
             AppLogger.shared.error("Failed to start recording [\(nsErr.domain) \(nsErr.code)]: \(nsErr.localizedDescription)")
             let isBg = UIApplication.shared.applicationState != .active
             if isBg {
-                status = .error("iOS 限制后台冷启动开麦（\(nsErr.code)）：请点键盘蓝色「激活离线语音通道」预热一次，之后即可持续免跳转直接说")
+                status = .error("iOS 限制后台冷启动开麦（\(nsErr.code)）：请轻点键盘中央麦克风激活离线语音通道一次，之后即可持续免跳转直接说")
             } else {
                 status = .error("启动录音失败：\(nsErr.localizedDescription)")
             }
