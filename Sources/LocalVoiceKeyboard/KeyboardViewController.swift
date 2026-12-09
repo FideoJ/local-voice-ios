@@ -24,7 +24,7 @@ private final class CapsuleKeyButton: UIButton {
             titleLabel?.font = .systemFont(ofSize: 16, weight: weight)
         }
         if let symbol {
-            let cfg = UIImage.SymbolConfiguration(pointSize: 15, weight: weight)
+            let cfg = UIImage.SymbolConfiguration(font: .systemFont(ofSize: 15, weight: weight))
             setImage(UIImage(systemName: symbol, withConfiguration: cfg), for: .normal)
         }
 
