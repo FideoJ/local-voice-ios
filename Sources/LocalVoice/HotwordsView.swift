@@ -4,6 +4,7 @@ struct HotwordsView: View {
     @EnvironmentObject private var store: HotwordStore
     @EnvironmentObject private var modelManager: ModelManager
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
 
     @State private var newPromptTerm = ""
     @State private var sourceText = ""
@@ -14,17 +15,26 @@ struct HotwordsView: View {
         NavigationStack {
             List {
                 Section {
-                    HStack {
-                        TextField("输入常说英文术语（如 Kubernetes、MRSet）", text: $newPromptTerm)
+                    HStack(spacing: 10) {
+                        TextField("添加英文或专业术语（如 Kubernetes）", text: $newPromptTerm)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
-                        Button("添加") {
-                            store.addPromptHotword(newPromptTerm)
-                            newPromptTerm = ""
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
-                        .disabled(newPromptTerm.trimmingCharacters(in: .whitespaces).isEmpty)
+                            .submitLabel(.done)
+                            .onSubmit(addPromptTerm)
+
+                        Button("添加", action: addPromptTerm)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(colorScheme == .dark ? Color.black : Color.white)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(
+                                newPromptTerm.trimmingCharacters(in: .whitespaces).isEmpty
+                                    ? Color.secondary.opacity(0.25)
+                                    : (colorScheme == .dark ? Color.white : Color(white: 0.11)),
+                                in: Capsule()
+                            )
+                            .buttonStyle(.plain)
+                            .disabled(newPromptTerm.trimmingCharacters(in: .whitespaces).isEmpty)
                     }
 
                     ForEach(Array(store.promptHotwords.enumerated()), id: \.offset) { _, term in
@@ -35,12 +45,12 @@ struct HotwordsView: View {
                         store.promptHotwords.remove(atOffsets: offsets)
                     }
                 } header: {
-                    Text("LLM 原生热词提示（\(store.promptHotwords.count) 个 · 强烈推荐）")
+                    Text("解码器原生热词（\(store.promptHotwords.count)）")
                 } footer: {
-                    Text("直接注入 Qwen3-ASR / FunASR-Nano 解码器，英文口音不标准也能精准拼写（建议保留最常用 25 个以内）。")
+                    Text("直接注入 Qwen3-ASR / FunASR-Nano 解码器，建议保留最常用 25 个以内。")
                 }
 
-                Section("后处理替换规则（兜底 · 保存即生效）") {
+                Section {
                     TextField("常见误识别（如 pie test）", text: $sourceText)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
@@ -54,26 +64,34 @@ struct HotwordsView: View {
                         targetText = ""
                         isRegex = false
                     }
-                    .disabled(sourceText.trimmingCharacters(in: .whitespaces).isEmpty
-                              || targetText.trimmingCharacters(in: .whitespaces).isEmpty)
+                    .fontWeight(.medium)
+                    .disabled(
+                        sourceText.trimmingCharacters(in: .whitespaces).isEmpty
+                            || targetText.trimmingCharacters(in: .whitespaces).isEmpty
+                    )
+                } header: {
+                    Text("后处理替换规则")
                 }
 
-                Section("当前替换规则（\(store.rules.count) 条 · 左滑删除）") {
+                Section {
                     ForEach(store.rules) { rule in
-                        HStack {
-                            VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 8) {
+                            VStack(alignment: .leading, spacing: 3) {
                                 Text(rule.source)
                                     .font(.subheadline.monospaced())
                                 if rule.isRegex {
                                     Text("REGEX")
-                                        .font(.caption2.weight(.semibold))
+                                        .font(.system(size: 10, weight: .semibold))
                                         .foregroundStyle(.orange)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 1)
+                                        .background(Color.orange.opacity(0.14), in: Capsule())
                                 }
                             }
                             Spacer()
                             Image(systemName: "arrow.right")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
                             Text(rule.target)
                                 .font(.subheadline.weight(.medium))
                         }
@@ -81,9 +99,12 @@ struct HotwordsView: View {
                     .onDelete { offsets in
                         store.rules.remove(atOffsets: offsets)
                     }
+                } header: {
+                    Text("已生效规则（\(store.rules.count)）")
                 }
             }
-            .navigationTitle("热词 / 术语纠错")
+            .listStyle(.insetGrouped)
+            .navigationTitle("热词与纠错")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
@@ -95,8 +116,16 @@ struct HotwordsView: View {
                     Button("完成") {
                         dismiss()
                     }
+                    .fontWeight(.semibold)
                 }
             }
         }
+    }
+
+    private func addPromptTerm() {
+        let trimmed = newPromptTerm.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty else { return }
+        store.addPromptHotword(trimmed)
+        newPromptTerm = ""
     }
 }

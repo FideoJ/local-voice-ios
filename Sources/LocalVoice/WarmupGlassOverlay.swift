@@ -9,14 +9,14 @@ struct WarmupGlassOverlay: View {
 
     var body: some View {
         ZStack {
-            Color.black.opacity(0.18)
+            Color.black.opacity(0.16)
                 .ignoresSafeArea()
                 .onTapGesture { dismiss() }
 
             VStack(spacing: 12) {
                 Image(systemName: "checkmark.circle.fill")
                     .font(.system(size: 44, weight: .medium))
-                    .foregroundStyle(.green)
+                    .foregroundStyle(LiquidGlassTheme.readyGreen)
                     .symbolEffect(.bounce, value: animateCheckmark)
 
                 Text("通道已就绪")
@@ -26,10 +26,12 @@ struct WarmupGlassOverlay: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
-            .padding(.horizontal, 28)
-            .padding(.vertical, 24)
-            .modifier(LiquidGlassCardModifier(cornerRadius: 28))
-            .shadow(color: .black.opacity(0.12), radius: 24, y: 10)
+            .padding(.horizontal, 30)
+            .padding(.vertical, 26)
+            .liquidGlassSurface(
+                in: RoundedRectangle(cornerRadius: 30, style: .continuous),
+                shadowRadius: 24
+            )
         }
         .transition(.opacity.combined(with: .scale(scale: 0.94)))
         .task(id: isPresented) {
@@ -47,38 +49,5 @@ struct WarmupGlassOverlay: View {
         withAnimation(.easeOut(duration: 0.2)) {
             isPresented = false
         }
-    }
-}
-
-private struct LiquidGlassCardModifier: ViewModifier {
-    let cornerRadius: CGFloat
-
-    func body(content: Content) -> some View {
-        #if compiler(>=6.2)
-        if #available(iOS 26.0, *) {
-            content
-                .glassEffect(.regular, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-        } else {
-            fallbackGlass(content)
-        }
-        #else
-        fallbackGlass(content)
-        #endif
-    }
-
-    private func fallbackGlass(_ content: Content) -> some View {
-        content
-            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .strokeBorder(
-                        LinearGradient(
-                            colors: [.white.opacity(0.58), .white.opacity(0.12)],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        ),
-                        lineWidth: 1
-                    )
-            )
     }
 }
