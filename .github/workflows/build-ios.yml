@@ -5,6 +5,10 @@ on:
     branches: [ main ]
   workflow_dispatch:
 
+concurrency:
+  group: build-ios-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: write
 
@@ -20,6 +24,14 @@ jobs:
         run: |
           echo "Available Xcodes:"
           ls -d /Applications/Xcode*.app || true
+          if [ -d "/Applications/Xcode_26.3.app" ]; then
+            sudo xcode-select -s /Applications/Xcode_26.3.app/Contents/Developer
+          else
+            XCODE_26=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -n "$XCODE_26" ]; then
+              sudo xcode-select -s "$XCODE_26/Contents/Developer"
+            fi
+          fi
           xcodebuild -version
 
       - name: Install XcodeGen
